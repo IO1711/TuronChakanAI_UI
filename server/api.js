@@ -118,20 +118,12 @@ async function streamChat(req, res, settings, library, disconnected) {
   const passages = documents.flatMap((document) => document.passages);
 
   const begin = () => res.writeHead(200, {
-    'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store',
+    'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store, no-transform',
   });
   const emit = async (event) => {
     disconnected.throwIfAborted();
     if (!res.write(JSON.stringify(event) + '\n')) await once(res, 'drain', { signal: disconnected });
   };
-
-  if (!passages.length) {
-    begin();
-    await emit({ type: 'delta', text: 'Your library has no readable text yet. Add a text document to the project’s `library/` folder, then retry this question.' });
-    await emit({ type: 'done' });
-    res.end();
-    return;
-  }
 
   const maximum = await modelContext(settings, AbortSignal.any([disconnected, AbortSignal.timeout(7000)]));
   const context = settings.context === 'max' ? maximum : Math.min(maximum, settings.context);
@@ -160,20 +152,22 @@ async function streamChat(req, res, settings, library, disconnected) {
   res.end();
 }
 
-export function localApi() {
+export function localApi(sharing) {
   function install(server) {
     const root = server.config.root;
     const settings = createSettings(root);
-    const history = createHistory(root);
+    const localHistory = createHistory(join(root, '.turon'));
     const library = createLibrary(join(root, 'library'));
 
     server.middlewares.use(async (req, res, next) => {
+      const history = sharing ? sharing.authorize(req, res) : localHistory;
+      if (!history) return;
       const url = new URL(req.url, 'http://127.0.0.1');
       if (!url.pathname.startsWith('/api/')) return next();
 
       const host = req.headers.host ?? '';
       const origin = req.headers.origin;
-      if (!/^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(host) || (origin && origin !== 'http://' + host)) {
+      if (!sharing && (!/^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(host) || (origin && origin !== 'http://' + host))) {
         return sendJson(res, 403, { error: 'Open this app through its local address.' });
       }
 
@@ -182,15 +176,27 @@ export function localApi() {
       const { signal } = controller;
       try {
         const route = req.method + ' ' + url.pathname;
-        if (route === 'GET /api/history') return sendJson(res, 200, { chats: await history.get() });
+        if (sharing && route === 'PUT /api/settings') return sendJson(res, 403, { error: 'Only the host can change settings.' });
+        if (sharing && route === 'POST /api/history') return sendJson(res, 403, { error: 'Shared chats begin with a new history.' });
+        if (route === 'GET /api/history') {
+          const chats = await history.get();
+          return sendJson(res, 200, { chats: sharing ? chats ?? [] : chats });
+        }
         if (route === 'POST /api/history') {
           const { chats } = (await readJson(req, Infinity)) ?? {};
           return sendJson(res, 200, { chats: await history.initialize(chats) });
         }
         if (route === 'PATCH /api/history') {
-          return sendJson(res, 200, { chats: await history.change(await readJson(req, Infinity)) });
+          const change = await readJson(req, sharing ? 8 * 1024 * 1024 : Infinity);
+          if (sharing) await history.initialize([]);
+          return sendJson(res, 200, { chats: await history.change(change) });
         }
-        if (route === 'GET /api/settings') return sendJson(res, 200, await settings.get());
+        if (route === 'GET /api/settings') {
+          const value = await settings.get();
+          return sendJson(res, 200, sharing
+            ? { context: value.context, reasoning: value.reasoning, shared: true }
+            : value);
+        }
         if (route === 'PUT /api/settings') return sendJson(res, 200, await settings.set(await readJson(req)));
         if (route === 'GET /api/status') {
           const value = await settings.get();
@@ -198,13 +204,14 @@ export function localApi() {
             const maximum = await modelContext(value, AbortSignal.any([signal, AbortSignal.timeout(5000)]));
             return sendJson(res, 200, { connected: true, maximum });
           } catch (error) {
-            return sendJson(res, 200, { connected: false, maximum: MAX_CONTEXT, error: error.message });
+            const detail = sharing ? 'Ollama is unavailable on the host Mac.' : error.message;
+            return sendJson(res, 200, { connected: false, maximum: MAX_CONTEXT, error: detail });
           }
         }
         if (route === 'GET /api/library') {
           const { documents, skipped } = await library.refresh();
           return sendJson(res, 200, {
-            root: library.root, skipped,
+            root: sharing ? undefined : library.root, skipped,
             documents: documents.map(({ path, size }) => ({ path, size })),
           });
         }
@@ -219,8 +226,9 @@ export function localApi() {
         sendJson(res, 404, { error: 'Unknown API endpoint.' });
       } catch (error) {
         if (signal.aborted || res.writableEnded) return;
-        if (res.headersSent) res.end(JSON.stringify({ type: 'error', error: error.message }) + '\n');
-        else sendJson(res, 400, { error: error.message });
+        const detail = sharing ? 'The host app could not complete this request. Try again or contact the host.' : error.message;
+        if (res.headersSent) res.end(JSON.stringify({ type: 'error', error: detail }) + '\n');
+        else sendJson(res, 400, { error: detail });
       }
     });
   }

@@ -96,7 +96,7 @@ export const Message = memo(function Message({ message, live, editable, retryabl
       <div className="assistant-body">
         <div className="assistant-name">Turon Library</div>
         {message.content && <Markdown content={message.content} sources={message.sources} onSource={onSource} />}
-        {live && !message.content && <div className="thinking" role="status"><span /><span /><span />{message.phase || 'Reading your library'}</div>}
+        {live && !message.content && <div className="thinking" role="status"><span /><span /><span />{message.phase || 'Preparing your reply'}</div>}
         {message.error && <p className="message-error" role="alert">{message.error}</p>}
         {message.stopped && <p className="message-meta">Generation stopped</p>}
         {message.reason === 'length' && <p className="message-meta">The model reached the response limit.</p>}

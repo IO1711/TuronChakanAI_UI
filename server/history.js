@@ -52,8 +52,7 @@ function applyChange(chats, change) {
   }
 }
 
-export function createHistory(root) {
-  const directory = join(root, '.turon');
+export function createHistory(directory) {
   const file = join(directory, 'chats.json');
   let pendingWrite = Promise.resolve();
 

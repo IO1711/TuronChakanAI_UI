@@ -102,6 +102,9 @@ export default function App() {
   const messages = selected?.messages ?? [];
   const hasConversation = !!messages.length;
   const context = settings.context === 'max' ? status.maximum : Math.min(status.maximum, settings.context);
+  const shared = settings.shared;
+  const SettingsControl = shared ? 'span' : 'button';
+  const openSettings = shared ? undefined : () => setPanel({ type: 'settings' });
   const queryText = query.trim().toLocaleLowerCase();
   const matchingChats = chats.filter((chat) => !queryText || [chat.title, ...chat.messages.map(({ content }) => content)].some(
     (value) => value.toLocaleLowerCase().includes(queryText),
@@ -364,11 +367,13 @@ export default function App() {
             ))}
           </nav>
         </div>
-        <div className="sidebar-footer">
-          <button type="button" className="sidebar-link" onClick={() => { setSidebarOpen(false); setPanel({ type: 'settings' }); }}>
-            <Settings2 size={17} aria-hidden="true" /><span>Settings</span><ChevronRight size={15} aria-hidden="true" />
-          </button>
-        </div>
+        {!shared && (
+          <div className="sidebar-footer">
+            <button type="button" className="sidebar-link" onClick={() => { setSidebarOpen(false); openSettings(); }}>
+              <Settings2 size={17} aria-hidden="true" /><span>Settings</span><ChevronRight size={15} aria-hidden="true" />
+            </button>
+          </div>
+        )}
       </aside>
 
       <main className="main">
@@ -378,10 +383,10 @@ export default function App() {
           {selected && <IconButton icon={MoreHorizontal} label="Conversation options" onClick={() => setPanel({ type: 'options' })} />}
           <div className="top-actions">
             <button type="button" className="top-library" onClick={showLibrary}><Files size={16} aria-hidden="true" /><span>Library</span></button>
-            <button type="button" className="connection-badge" title={status.error ?? 'Ollama connection settings'} onClick={() => setPanel({ type: 'settings' })}>
+            <SettingsControl type={shared ? undefined : 'button'} className="connection-badge" title={status.error ?? (shared ? undefined : 'Ollama connection settings')} onClick={openSettings}>
               <i className={'status-dot ' + (status.connected ? 'online' : '')} />
               <span>{status.checking ? 'Connecting…' : status.connected ? 'Ollama connected' : 'Ollama offline'}</span>
-            </button>
+            </SettingsControl>
           </div>
         </header>
         <div className="main-body">
@@ -412,7 +417,7 @@ export default function App() {
               {editing && <div className="editing-row">Editing message <IconButton icon={X} label="Cancel edit" onClick={() => { setEditing(null); setDraft(''); }} /></div>}
               <textarea
                 ref={textarea} rows={1} aria-label="Message"
-                placeholder="Ask a question about your documents…"
+                placeholder="Ask a question…"
                 value={draft} onChange={(event) => setDraft(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
@@ -422,21 +427,21 @@ export default function App() {
                 }}
               />
               <div className="composer-toolbar">
-                <button type="button" className="model-chip" onClick={() => setPanel({ type: 'settings' })} title={context.toLocaleString() + ' token context window'}>
+                <SettingsControl type={shared ? undefined : 'button'} className="model-chip" onClick={openSettings} title={context.toLocaleString() + ' token context window'}>
                   <Cpu size={15} aria-hidden="true" /> {MODEL}<span>{Math.round(context / 1024)}K context</span>
-                </button>
+                </SettingsControl>
                 {streaming && !pendingReply
                   ? <IconButton icon={Square} label="Stop generation" className="send-button stop-button" onClick={() => request.current?.abort()} />
                   : <button type="submit" className="send-button" aria-label="Send message" title={live?.pendingChange ? 'Save or discard the unsaved reply first' : live ? 'Another chat is generating' : 'Send message'} disabled={!draft.trim() || !!live || !ready}><ArrowUp size={19} aria-hidden="true" /></button>}
               </div>
             </form>
-            <div className="composer-caption"><span>Answers cite your library documents.</span><span><kbd>Shift</kbd> + <kbd>Enter</kbd> for a new line</span></div>
+            <div className="composer-caption"><span>Library answers include citations.</span><span><kbd>Shift</kbd> + <kbd>Enter</kbd> for a new line</span></div>
           </div>
         </div>
       </main>
 
-      {panel?.type === 'settings' && <SettingsPanel value={settings} status={status} close={closePanel} checkConnection={checkConnection} onSave={(saved) => { setSettings(saved); checkConnection(); }} />}
-      {panel?.type === 'library' && <LibraryPanel library={library} close={closePanel} refresh={refreshLibrary} />}
+      {!shared && panel?.type === 'settings' && <SettingsPanel value={settings} status={status} close={closePanel} checkConnection={checkConnection} onSave={(saved) => { setSettings(saved); checkConnection(); }} />}
+      {panel?.type === 'library' && <LibraryPanel library={library} shared={shared} close={closePanel} refresh={refreshLibrary} />}
       {panel?.type === 'source' && <SourcePanel source={panel.source} close={closePanel} />}
       {panel?.type === 'options' && selected && (
         <Dialog title="Conversation options" close={closePanel}>

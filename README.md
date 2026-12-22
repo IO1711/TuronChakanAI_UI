@@ -18,9 +18,23 @@ For a built copy, run `npm run build` and then `npm start` instead of `npm run d
 
 Check Ollama directly with `curl http://127.0.0.1:11434/api/version`. If the model is missing on that Mac, run `ollama pull gpt-oss:20b`.
 
+## Create a public link
+
+On the Mac running Ollama, install [Cloudflare Tunnel](https://formulae.brew.sh/formula/cloudflared) once with `brew install cloudflared`. Then run:
+
+```sh
+npm run share
+```
+
+The command builds the app and prints a temporary HTTPS link, the username `visitor`, and a generated password. Keep Ollama and this command running while people use the link. Press **Ctrl+C** to stop sharing. Each run creates a new URL and generates a fresh password by default. You can set `TURON_SHARE_PASSWORD` before starting to use your own password of at least 12 characters. [Cloudflare Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/)
+
+Visitors who sign in can ask questions and browse the shared library documents. Each browser gets its own chat history. Public chats are stored separately under `.turon/shared/` and are available to that browser while the link is active. The link provides no access to your local chats or Ollama settings.
+
 ## Use the document library
 
 Put UTF-8 files in [library/](./library/). Subfolders are supported. Supported extensions are `.txt`, `.text`, `.md`, `.markdown`, `.csv`, `.tsv`, `.json`, `.jsonl`, `.log`, and `.rst`. The app reads changes when you send a question or open or refresh **Document library**.
+
+When the library has no readable documents, you can still chat with Ollama and ask general questions. The assistant explains that the library is empty when a question requires your documents.
 
 When the documents fit, the app can pass all passages to Ollama. For larger libraries, it ranks shorter passages by how closely they match the question and recent conversation. No embedding model is required. Click a numbered citation to see the source filename, line range, and excerpt used for that reply. The model can still misread or cite the wrong passage, so open the reference when you need to verify a detail.
 

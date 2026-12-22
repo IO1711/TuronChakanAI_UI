@@ -55,7 +55,7 @@ export function SettingsPanel({ value, status, close, onSave, checkConnection })
   );
 }
 
-export function LibraryPanel({ library, close, refresh }) {
+export function LibraryPanel({ library, shared, close, refresh }) {
   const [document, setDocument] = useState(null);
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState('');
@@ -82,7 +82,9 @@ export function LibraryPanel({ library, close, refresh }) {
         </div>
       ) : (
         <div className="drawer-content">
-          <p className="help-text">Add UTF-8 text, Markdown, CSV, or JSON files to the project’s <code>library/</code> folder.</p>
+          {shared
+            ? <p className="help-text">These documents are shared by the host.</p>
+            : <p className="help-text">Add UTF-8 text, Markdown, CSV, or JSON files to the project’s <code>library/</code> folder.</p>}
           {library.root && <div className="folder-path"><FolderOpen size={17} aria-hidden="true" /><code title={library.root}>{library.root}</code><CopyButton text={library.root} label="Copy folder path" /></div>}
           <div className="document-list-heading">
             <h3>{library.documents.length} {library.documents.length === 1 ? 'document' : 'documents'}</h3>
