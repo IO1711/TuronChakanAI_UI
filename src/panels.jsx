@@ -55,7 +55,7 @@ export function SettingsPanel({ value, status, close, onSave, checkConnection })
   );
 }
 
-export function LibraryPanel({ library, shared, close, refresh }) {
+export function LibraryPanel({ library, shared, close, refresh, onPreview, onAsk }) {
   const [document, setDocument] = useState(null);
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState('');
@@ -64,7 +64,9 @@ export function LibraryPanel({ library, shared, close, refresh }) {
     setOpening(true);
     setError('');
     try {
-      setDocument(await api('/api/document?' + new URLSearchParams({ file: path })));
+      const opened = await api('/api/document?' + new URLSearchParams({ file: path }));
+      setDocument(opened);
+      if (opened.text.trim()) onPreview(opened.path);
     } catch (failure) {
       setError(failure.message);
     } finally {
@@ -78,6 +80,7 @@ export function LibraryPanel({ library, shared, close, refresh }) {
         <div className="drawer-content">
           <button type="button" className="text-button inline-button" onClick={() => setDocument(null)}><ArrowLeft size={15} /> All documents</button>
           <h3 className="document-name">{document.path}</h3>
+          {document.text.trim() && <button type="button" className="secondary-button ask-document" onClick={() => onAsk(document.path)}>Ask about this document</button>}
           <pre className="document-text">{document.text || 'This file is empty.'}</pre>
         </div>
       ) : (

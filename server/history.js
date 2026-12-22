@@ -16,6 +16,8 @@ function validChat(chat) {
     && chat.messages.every((message, index) => (
       isText(message?.id) && typeof message.content === 'string'
       && message.role === (index % 2 === 0 ? 'user' : 'assistant')
+      && (message.document === undefined || isText(message.document))
+      && (message.documentChoices === undefined || (Array.isArray(message.documentChoices) && message.documentChoices.every(isText)))
       && (message.sources === undefined || (Array.isArray(message.sources) && message.sources.every(validSource)))
     ));
 }

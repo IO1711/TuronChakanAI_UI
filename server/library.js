@@ -5,8 +5,12 @@ import { extname, join, relative, resolve } from 'node:path';
 const extensions = new Set(['.txt', '.text', '.md', '.markdown', '.csv', '.tsv', '.json', '.jsonl', '.log', '.rst']);
 const stopWords = new Set('a an and are as at be by can could did do does for from had has have how i in is it its me my of on or our please should tell than that the their them then there these they this to us was were what when where which who why will with would you your'.split(' '));
 
-function terms(text) {
+export function terms(text) {
   return text.normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+}
+
+export function searchTerms(text) {
+  return terms(text).filter((term) => !stopWords.has(term));
 }
 
 function makePassages(text, path) {
@@ -118,9 +122,7 @@ export function createLibrary(root) {
 export function rankPassages(passages, question, earlierQuestions) {
   const query = new Map();
   for (const [text, weight] of [...earlierQuestions.map((text) => [text, 0.25]), [question, 1]]) {
-    for (const term of terms(text)) {
-      if (!stopWords.has(term)) query.set(term, weight);
-    }
+    for (const term of searchTerms(text)) query.set(term, weight);
   }
   const frequency = new Map();
   for (const passage of passages) {

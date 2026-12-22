@@ -3,6 +3,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { BookOpen, FileText, PencilLine, RotateCcw } from 'lucide-react';
 import { CopyButton, IconButton } from './ui.jsx';
+import { ReplyProgress } from './logs.jsx';
 
 const marker = /\[(\d+)\]/g;
 
@@ -76,11 +77,14 @@ const Markdown = memo(function Markdown({ content, sources, onSource }) {
   );
 });
 
-export const Message = memo(function Message({ message, live, editable, retryable, onEdit, onRetry, onSource }) {
+export const Message = memo(function Message({ message, live, progress, editable, retryable, onEdit, onRetry, onSource, onChooseDocument }) {
   if (message.role === 'user') {
     return (
       <article className="user-turn" aria-label="Your message">
-        <div className="user-message">{message.content}</div>
+        <div className="user-message">
+          {message.document && <span className="message-document"><FileText size={14} aria-hidden="true" />{message.document}</span>}
+          {message.content}
+        </div>
         <div className="message-actions">
           <CopyButton text={message.content} label="Copy message" />
           {editable && <IconButton icon={PencilLine} label="Edit message" onClick={() => onEdit(message)} />}
@@ -95,8 +99,18 @@ export const Message = memo(function Message({ message, live, editable, retryabl
       <span className="message-mark"><BookOpen size={17} aria-hidden="true" /></span>
       <div className="assistant-body">
         <div className="assistant-name">Turon Library</div>
+        {message.document && <span className="message-document"><FileText size={14} aria-hidden="true" />{message.document}</span>}
+        {live && progress && <ReplyProgress stage={progress.entries.at(-1)?.stage} startedAt={progress.startedAt} />}
         {message.content && <Markdown content={message.content} sources={message.sources} onSource={onSource} />}
-        {live && !message.content && <div className="thinking" role="status"><span /><span /><span />{message.phase || 'Preparing your reply'}</div>}
+        {retryable && !!message.documentChoices?.length && (
+          <div className="references" aria-label="Choose a document">
+            {message.documentChoices.map((path) => (
+              <button type="button" key={path} className="source-chip" title={path} onClick={() => onChooseDocument(path)}>
+                <FileText size={14} aria-hidden="true" /><span>{path}</span>
+              </button>
+            ))}
+          </div>
+        )}
         {message.error && <p className="message-error" role="alert">{message.error}</p>}
         {message.stopped && <p className="message-meta">Generation stopped</p>}
         {message.reason === 'length' && <p className="message-meta">The model reached the response limit.</p>}
@@ -113,7 +127,7 @@ export const Message = memo(function Message({ message, live, editable, retryabl
         {!live && (
           <div className="message-actions">
             {message.content && <CopyButton text={message.content} label="Copy answer" />}
-            {retryable && <IconButton icon={RotateCcw} label={message.error || message.stopped ? 'Retry answer' : 'Regenerate answer'} onClick={onRetry} />}
+            {retryable && message.reason !== 'clarification' && <IconButton icon={RotateCcw} label={message.error || message.stopped ? 'Retry answer' : 'Regenerate answer'} onClick={onRetry} />}
           </div>
         )}
       </div>

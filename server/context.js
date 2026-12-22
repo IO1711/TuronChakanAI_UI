@@ -29,14 +29,15 @@ function collectSources(passages, budget, stopAtOverflow = false) {
   return { sources, evidence: '[' + serialized.join(',') + ']' };
 }
 
-export function prepareChat(messages, passages, context) {
+export function prepareChat(messages, passages, context, documentPath) {
   const question = messages.at(-1).content;
   const outputTokens = Math.min(8192, Math.floor(context / 4));
   // Account for Ollama's chat framing and leave room for reasoning and the final answer.
   const inputLimit = context - outputTokens - 512;
   const hasLibrary = passages.length > 0;
   const instructions = hasLibrary ? libraryInstructions : emptyLibraryInstructions;
-  const prefix = hasLibrary ? questionHeader + question + sourcesHeader : question;
+  const focus = documentPath ? '\n\nReferenced document (library filename): ' + JSON.stringify(documentPath) : '';
+  const prefix = hasLibrary ? questionHeader + question + focus + sourcesHeader : question;
   const fixedCost = messageCost(instructions) + messageCost(hasLibrary ? prefix + '[]' : prefix);
   if (fixedCost > inputLimit) throw new Error('This question is too long for the selected context. Increase the context or shorten your message.');
 
@@ -62,7 +63,7 @@ export function prepareChat(messages, passages, context) {
     for (const passage of passages) {
       if (!firstByDocument.has(passage.path)) firstByDocument.set(passage.path, passage);
     }
-    evidence = collectSources(matches.length ? matches : firstByDocument.values(), sourceBudget);
+    evidence = collectSources(matches.length ? matches : documentPath ? passages : firstByDocument.values(), sourceBudget);
   }
 
   return {

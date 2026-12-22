@@ -2,9 +2,11 @@ import { once } from 'node:events';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { CONTEXT_OPTIONS, DEFAULT_ENDPOINT, MAX_CONTEXT, MODEL, REASONING_OPTIONS } from '../shared/ollama.js';
 import { readNdjson } from '../shared/ndjson.js';
 import { prepareChat } from './context.js';
+import { resolveDocuments } from './document-scope.js';
 import { createHistory } from './history.js';
 import { createLibrary } from './library.js';
 
@@ -111,23 +113,73 @@ function validateMessages(messages) {
   return messages.map(({ role, content }) => ({ role, content }));
 }
 
-async function streamChat(req, res, settings, library, disconnected) {
-  const { messages: input } = (await readJson(req)) ?? {};
-  const messages = validateMessages(input);
-  const { documents } = await library.refresh();
-  const passages = documents.flatMap((document) => document.passages);
+function chatMetrics(chunk) {
+  const milliseconds = (value) => Number.isFinite(value) ? value / 1e6 : undefined;
+  return {
+    totalMs: milliseconds(chunk.total_duration),
+    loadMs: milliseconds(chunk.load_duration),
+    promptMs: milliseconds(chunk.prompt_eval_duration),
+    generationMs: milliseconds(chunk.eval_duration),
+    promptTokens: chunk.prompt_eval_count,
+    cachedTokens: chunk.prompt_eval_cached_count,
+    generatedTokens: chunk.eval_count,
+  };
+}
 
-  const begin = () => res.writeHead(200, {
+async function streamChat(req, res, settingsStore, library, disconnected) {
+  const started = performance.now();
+  const { messages: input, documentPath, previousDocuments } = (await readJson(req)) ?? {};
+  const messages = validateMessages(input);
+  res.writeHead(200, {
     'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store, no-transform',
   });
   const emit = async (event) => {
     disconnected.throwIfAborted();
     if (!res.write(JSON.stringify(event) + '\n')) await once(res, 'drain', { signal: disconnected });
   };
+  const progress = (stage, detail) => emit({
+    type: 'progress', stage, detail, serverMs: Math.round(performance.now() - started),
+  });
 
+  await progress('Loading app settings');
+  const settings = await settingsStore.get();
+  await progress('Scanning the document library');
+  const { documents, skipped } = await library.refresh();
+  await emit({ type: 'library', documents: documents.length });
+  const scope = resolveDocuments(documents, messages.at(-1).content, { documentPath, previousDocuments });
+  if (scope.choices) {
+    await progress('Waiting for the user to choose a document');
+    await emit({ type: 'document-choices', paths: scope.choices.slice(0, 8).map(({ path }) => path) });
+    await emit({
+      type: 'delta',
+      text: scope.unavailable
+        ? 'That file is missing or has no readable text. Choose another file from the library.'
+        : 'Which document do you mean? Choose a file below or give me part of its name.',
+    });
+    await emit({ type: 'done', reason: 'clarification' });
+    res.end();
+    return;
+  }
+  const document = scope.document;
+  const passages = document ? document.passages : documents.flatMap(({ passages }) => passages);
+  if (document) {
+    await progress('Identified the document', { document: document.path });
+    await emit({ type: 'document', path: document.path });
+  }
+  await progress('Checking the model in Ollama', {
+    model: MODEL, documents: documents.length, passages: passages.length, unreadable: skipped.length,
+  });
   const maximum = await modelContext(settings, AbortSignal.any([disconnected, AbortSignal.timeout(7000)]));
   const context = settings.context === 'max' ? maximum : Math.min(maximum, settings.context);
-  const prepared = prepareChat(messages, passages, context);
+  await progress('Preparing the prompt', { context, reasoning: settings.reasoning });
+  await yieldToEventLoop();
+  disconnected.throwIfAborted();
+  const prepared = prepareChat(messages, passages, context, document?.path);
+  await progress('Waiting for Ollama’s first output', {
+    excerpts: prepared.sources.length,
+    historyTurns: (prepared.messages.length - 2) / 2,
+    responseBudget: prepared.outputTokens,
+  });
   const upstream = await ollamaPost(settings, '/api/chat', {
     model: MODEL,
     messages: prepared.messages,
@@ -136,14 +188,28 @@ async function streamChat(req, res, settings, library, disconnected) {
     options: { num_ctx: context, num_predict: prepared.outputTokens },
   }, disconnected);
 
-  begin();
   await emit({ type: 'sources', sources: prepared.sources });
   let complete = false;
+  let receivedThinking = false;
+  let receivedAnswer = false;
   for await (const chunk of readNdjson(upstream.body)) {
     if (chunk.error) throw new Error(chunk.error);
-    if (chunk.message?.content) await emit({ type: 'delta', text: chunk.message.content });
+    if (chunk.message?.thinking) {
+      if (!receivedThinking) {
+        receivedThinking = true;
+        await progress('Receiving model thinking');
+      }
+      await emit({ type: 'thinking', text: chunk.message.thinking });
+    }
+    if (chunk.message?.content) {
+      if (!receivedAnswer) {
+        receivedAnswer = true;
+        await progress('Streaming the answer');
+      }
+      await emit({ type: 'delta', text: chunk.message.content });
+    }
     if (chunk.done) {
-      await emit({ type: 'done', reason: chunk.done_reason, promptTokens: chunk.prompt_eval_count, context });
+      await emit({ type: 'done', reason: chunk.done_reason, metrics: chatMetrics(chunk) });
       complete = true;
       break;
     }
@@ -222,7 +288,7 @@ export function localApi(sharing) {
             ? sendJson(res, 200, { path: document.path, text: document.text })
             : sendJson(res, 404, { error: 'This document is no longer in the library.' });
         }
-        if (route === 'POST /api/chat') return await streamChat(req, res, await settings.get(), library, signal);
+        if (route === 'POST /api/chat') return await streamChat(req, res, settings, library, signal);
         sendJson(res, 404, { error: 'Unknown API endpoint.' });
       } catch (error) {
         if (signal.aborted || res.writableEnded) return;

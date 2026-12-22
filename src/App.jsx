@@ -2,12 +2,13 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import {
   ArrowDown, ArrowDownRight, ArrowUp, BookOpen, ChevronRight, Command, Cpu,
   Download, FileSearch, Files, Layers3, LibraryBig, ListChecks, Menu, MessageSquare,
-  MoreHorizontal, PencilLine, Plus, Search, Settings2, Square, Trash2, X,
+  MoreHorizontal, PencilLine, Plus, Search, Settings2, Square, Terminal, Trash2, X,
 } from 'lucide-react';
 import { DEFAULT_ENDPOINT, MAX_CONTEXT, MODEL } from '../shared/ollama.js';
 import { readNdjson } from '../shared/ndjson.js';
 import { citedSources, Message } from './messages.jsx';
 import { browserHistory, loadHistory, saveHistory } from './history.js';
+import { LogsPanel } from './logs.jsx';
 import { LibraryPanel, SettingsPanel, SourcePanel } from './panels.jsx';
 import { api, Dialog, IconButton } from './ui.jsx';
 import deskImage from './library-desk.jpg';
@@ -79,6 +80,8 @@ export default function App() {
   const [storageError, setStorageError] = useState('');
   const [query, setQuery] = useState('');
   const [draft, setDraft] = useState('');
+  const [attachedDocument, setAttachedDocument] = useState(null);
+  const [viewedDocument, setViewedDocument] = useState(null);
   const [editing, setEditing] = useState(null);
   const [panel, setPanel] = useState(null);
   const [nameDraft, setNameDraft] = useState('');
@@ -86,6 +89,7 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [below, setBelow] = useState(false);
   const [live, setLive] = useState(null);
+  const [traces, setTraces] = useState(() => new Map());
   const [settings, setSettings] = useState(defaults);
   const [status, setStatus] = useState({ checking: true, connected: false, maximum: MAX_CONTEXT });
   const [library, setLibrary] = useState({ documents: [], loading: true });
@@ -99,8 +103,9 @@ export default function App() {
   const selected = chats.find((chat) => chat.id === selectedId);
   const streaming = live?.chatId === selectedId ? live : null;
   const pendingReply = streaming?.pendingChange;
+  const trace = traces.get(selectedId);
   const messages = selected?.messages ?? [];
-  const hasConversation = !!messages.length;
+  const hasConversation = !!messages.length || !!streaming;
   const context = settings.context === 'max' ? status.maximum : Math.min(status.maximum, settings.context);
   const shared = settings.shared;
   const SettingsControl = shared ? 'span' : 'button';
@@ -209,6 +214,8 @@ export default function App() {
   function chooseChat(id) {
     setSelectedId(id);
     setDraft('');
+    setAttachedDocument(null);
+    setViewedDocument(null);
     setEditing(null);
     setSidebarOpen(false);
   }
@@ -227,55 +234,113 @@ export default function App() {
     refreshLibrary();
   }
 
+  function askAboutDocument(path) {
+    setAttachedDocument(path);
+    setDraft((current) => current.trim() ? current : 'What is this document about?');
+    closePanel();
+    requestAnimationFrame(() => textarea.current.focus({ preventScroll: true }));
+  }
+
   async function generate(chat, nextMessages, onStarted) {
     if (request.current || live) return;
     const controller = new AbortController();
     request.current = controller;
     const started = { ...chat, messages: nextMessages };
     const reply = { id: crypto.randomUUID(), role: 'assistant', content: '', sources: [] };
+    const trace = { startedAt: performance.now(), entries: [], thinking: '' };
+    let frame;
+    let finishing = false;
+    const log = (stage, detail, serverMs) => {
+      trace.entries.push({ stage, detail, serverMs, atMs: performance.now() - trace.startedAt });
+    };
+    const publishTrace = () => {
+      const snapshot = { ...trace, entries: [...trace.entries] };
+      setTraces((current) => new Map(current).set(chat.id, snapshot));
+    };
+    const publish = () => {
+      frame = undefined;
+      publishTrace();
+      setLive({ chatId: chat.id, message: { ...reply }, finishing });
+    };
+    const finish = (stage) => {
+      log(stage);
+      trace.endedAt = performance.now();
+      publishTrace();
+    };
+    log('Saving the question to chat history');
+    setSelectedId(chat.id);
+    publish();
+
     const previousMessageId = chat.messages ? chat.messages.at(-1)?.id ?? '' : null;
     if (!await commit({ action: 'save', chat: started, previousMessageId })) {
+      finish('Could not save the question');
+      setLive(null);
       request.current = null;
       return;
     }
     onStarted?.();
-    setSelectedId(chat.id);
-    setLive({ chatId: chat.id, message: { ...reply } });
-    refreshLibrary();
 
     try {
+      controller.signal.throwIfAborted();
+      log('Sending the chat request to the app server');
+      publish();
+      const previous = nextMessages.findLast((message) => message.role === 'assistant' && !message.error && (message.document || message.sources?.length));
+      const previousDocuments = previous?.document ? [previous.document] : previous?.sources?.map(({ path }) => path);
       const response = await fetch('/api/chat', {
         method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ messages: modelMessages(nextMessages) }),
+        body: JSON.stringify({
+          messages: modelMessages(nextMessages),
+          documentPath: nextMessages.at(-1).document,
+          previousDocuments: viewedDocument ? [viewedDocument] : previousDocuments,
+        }),
       });
       if (!response.ok) throw new Error((await response.json()).error || 'Could not start the reply.');
       let completed = false;
       for await (const event of readNdjson(response.body)) {
         if (event.type === 'error') throw new Error(event.error);
-        if (event.type === 'sources') {
-          reply.sources = event.sources;
-          reply.phase = 'Waiting for the model';
-        }
+        if (event.type === 'progress') log(event.stage, event.detail, event.serverMs);
+        if (event.type === 'library') setLibrary((state) => ({ ...state, count: event.documents }));
+        if (event.type === 'document') reply.document = event.path;
+        if (event.type === 'document-choices') reply.documentChoices = event.paths;
+        if (event.type === 'sources') reply.sources = event.sources;
+        if (event.type === 'thinking') trace.thinking += event.text;
         if (event.type === 'delta') reply.content += event.text;
         if (event.type === 'done') {
           reply.reason = event.reason;
+          trace.metrics = event.metrics;
+          if (event.reason !== 'clarification') log('Ollama finished generating', event.reason ? { reason: event.reason } : undefined);
           completed = true;
         }
-        setLive({ chatId: chat.id, message: { ...reply } });
+        frame ??= requestAnimationFrame(publish);
       }
       if (!completed) throw new Error('The reply ended early. You can retry the question.');
       if (!reply.content.trim()) throw new Error('Ollama returned no answer. Try again or select a lower reasoning effort.');
     } catch (error) {
-      if (controller.signal.aborted) reply.stopped = true;
-      else reply.error = error.message;
+      if (controller.signal.aborted) {
+        reply.stopped = true;
+        log('Generation stopped');
+      } else {
+        reply.error = error.message;
+        trace.error = error.message;
+        log('Reply failed');
+      }
     } finally {
+      if (frame !== undefined) cancelAnimationFrame(frame);
+      finishing = true;
       reply.sources = citedSources(reply.content, reply.sources);
       const change = {
         action: 'save', chat: { ...started, messages: [...nextMessages, reply] },
         previousMessageId: nextMessages.at(-1).id,
       };
-      if (await commit(change)) setLive(null);
-      else setLive({ chatId: chat.id, message: reply, pendingChange: change });
+      log('Saving the reply to chat history');
+      publish();
+      if (await commit(change)) {
+        finish(reply.stopped ? 'Stopped reply saved' : reply.error ? 'Error saved to chat history' : 'Reply saved');
+        setLive(null);
+      } else {
+        finish('Could not save the reply');
+        setLive({ chatId: chat.id, message: reply, pendingChange: change });
+      }
       request.current = null;
     }
   }
@@ -288,8 +353,12 @@ export default function App() {
     const chat = selected ?? { id: crypto.randomUUID(), title: title.length > 54 ? title.slice(0, 54).trimEnd() + '…' : title };
     const base = editing ? messages.slice(0, messages.findIndex(({ id }) => id === editing)) : messages;
     const retained = base.at(-1)?.role === 'user' ? base.slice(0, -1) : base;
-    generate(chat, [...retained, { id: crypto.randomUUID(), role: 'user', content }], () => {
+    const question = { id: crypto.randomUUID(), role: 'user', content };
+    if (attachedDocument) question.document = attachedDocument;
+    generate(chat, [...retained, question], () => {
       setDraft('');
+      setAttachedDocument(null);
+      setViewedDocument(null);
       setEditing(null);
     });
   }
@@ -297,6 +366,7 @@ export default function App() {
   const edit = useCallback((message) => {
     setEditing(message.id);
     setDraft(message.content);
+    setAttachedDocument(message.document ?? null);
     textarea.current.focus({ preventScroll: true });
   }, []);
 
@@ -304,11 +374,23 @@ export default function App() {
     if (selected) generate(selected, messages.at(-1)?.role === 'user' ? messages : messages.slice(0, -1));
   }
 
+  function chooseDocument(path) {
+    const question = messages.at(-2);
+    if (!selected || question?.role !== 'user' || messages.at(-1)?.reason !== 'clarification') return;
+    generate(selected, [...messages.slice(0, -2), { ...question, id: crypto.randomUUID(), document: path }]);
+  }
+
   async function saveReply() {
     if (streaming?.saving || !pendingReply) return;
     setLive({ ...streaming, saving: true });
-    if (await commit(pendingReply)) setLive(null);
-    else setLive({ ...streaming, saving: false });
+    const saved = await commit(pendingReply);
+    if (trace) {
+      const endedAt = performance.now();
+      const stage = saved ? 'Reply saved' : 'Could not save the reply';
+      const entry = { stage, atMs: endedAt - trace.startedAt };
+      setTraces((current) => new Map(current).set(streaming.chatId, { ...trace, endedAt, entries: [...trace.entries, entry] }));
+    }
+    setLive(saved ? null : { ...streaming, saving: false });
   }
 
   function prompt(value) {
@@ -330,6 +412,11 @@ export default function App() {
     setSavingDialog(true);
     if (await commit({ action: 'delete', id: selectedId })) {
       scrollPositions.current.delete(selectedId);
+      setTraces((current) => {
+        const next = new Map(current);
+        next.delete(selectedId);
+        return next;
+      });
       chooseChat(null);
       closePanel();
     }
@@ -353,7 +440,7 @@ export default function App() {
         </div>
         <button type="button" className="sidebar-link library-link" onClick={showLibrary}>
           <LibraryBig size={17} aria-hidden="true" /> <span>Document library</span>
-          <span className="side-count">{library.documents.length}</span>
+          <span className="side-count">{library.count ?? library.documents.length}</span>
         </button>
         <div className="history">
           <h2>Conversations</h2>
@@ -383,6 +470,7 @@ export default function App() {
           {selected && <IconButton icon={MoreHorizontal} label="Conversation options" onClick={() => setPanel({ type: 'options' })} />}
           <div className="top-actions">
             <button type="button" className="top-library" onClick={showLibrary}><Files size={16} aria-hidden="true" /><span>Library</span></button>
+            <button type="button" className="top-logs" aria-label="Logs" title="Reply logs" onClick={() => setPanel({ type: 'logs' })}><Terminal size={16} aria-hidden="true" /><span>Logs</span></button>
             <SettingsControl type={shared ? undefined : 'button'} className="connection-badge" title={status.error ?? (shared ? undefined : 'Ollama connection settings')} onClick={openSettings}>
               <i className={'status-dot ' + (status.connected ? 'online' : '')} />
               <span>{status.checking ? 'Connecting…' : status.connected ? 'Ollama connected' : 'Ollama offline'}</span>
@@ -395,10 +483,10 @@ export default function App() {
               {!hasConversation ? <Welcome onPrompt={prompt} /> : (
                 <div className="transcript">
                   {messages.map((message, index) => (
-                    <Message key={message.id} message={message} onEdit={edit} onRetry={retry} onSource={showSource}
+                    <Message key={message.id} message={message} onEdit={edit} onRetry={retry} onSource={showSource} onChooseDocument={chooseDocument}
                       editable={!live && index >= messages.length - 2} retryable={!live && index === messages.length - 1} />
                   ))}
-                  {streaming && <Message message={streaming.message} live={!pendingReply} onSource={showSource} />}
+                  {streaming && <Message message={streaming.message} live={!pendingReply} progress={trace} onSource={showSource} />}
                   {pendingReply && (
                     <div className="reply-actions">
                       <button type="button" className="secondary-button" onClick={saveReply} disabled={streaming.saving}>Retry saving reply</button>
@@ -414,7 +502,13 @@ export default function App() {
             {below && hasConversation && <button type="button" className="jump-button" onClick={() => scroller.current.scrollTo({ top: scroller.current.scrollHeight, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' })}><ArrowDown size={15} aria-hidden="true" /> Go to bottom</button>}
             {storageError && <p className="storage-notice" role="alert">{storageError}</p>}
             <form className="composer" onSubmit={send}>
-              {editing && <div className="editing-row">Editing message <IconButton icon={X} label="Cancel edit" onClick={() => { setEditing(null); setDraft(''); }} /></div>}
+              {editing && <div className="editing-row">Editing message <IconButton icon={X} label="Cancel edit" onClick={() => { setEditing(null); setDraft(''); setAttachedDocument(null); }} /></div>}
+              {attachedDocument && (
+                <div className="attached-document">
+                  <Files size={15} aria-hidden="true" /><span title={attachedDocument}>{attachedDocument}</span>
+                  <IconButton icon={X} label="Remove document from question" onClick={() => setAttachedDocument(null)} />
+                </div>
+              )}
               <textarea
                 ref={textarea} rows={1} aria-label="Message"
                 placeholder="Ask a question…"
@@ -430,7 +524,7 @@ export default function App() {
                 <SettingsControl type={shared ? undefined : 'button'} className="model-chip" onClick={openSettings} title={context.toLocaleString() + ' token context window'}>
                   <Cpu size={15} aria-hidden="true" /> {MODEL}<span>{Math.round(context / 1024)}K context</span>
                 </SettingsControl>
-                {streaming && !pendingReply
+                {streaming && !pendingReply && !streaming.finishing
                   ? <IconButton icon={Square} label="Stop generation" className="send-button stop-button" onClick={() => request.current?.abort()} />
                   : <button type="submit" className="send-button" aria-label="Send message" title={live?.pendingChange ? 'Save or discard the unsaved reply first' : live ? 'Another chat is generating' : 'Send message'} disabled={!draft.trim() || !!live || !ready}><ArrowUp size={19} aria-hidden="true" /></button>}
               </div>
@@ -441,7 +535,8 @@ export default function App() {
       </main>
 
       {!shared && panel?.type === 'settings' && <SettingsPanel value={settings} status={status} close={closePanel} checkConnection={checkConnection} onSave={(saved) => { setSettings(saved); checkConnection(); }} />}
-      {panel?.type === 'library' && <LibraryPanel library={library} shared={shared} close={closePanel} refresh={refreshLibrary} />}
+      {panel?.type === 'logs' && <LogsPanel trace={trace} close={closePanel} />}
+      {panel?.type === 'library' && <LibraryPanel library={library} shared={shared} close={closePanel} refresh={refreshLibrary} onPreview={setViewedDocument} onAsk={askAboutDocument} />}
       {panel?.type === 'source' && <SourcePanel source={panel.source} close={closePanel} />}
       {panel?.type === 'options' && selected && (
         <Dialog title="Conversation options" close={closePanel}>

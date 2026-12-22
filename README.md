@@ -36,6 +36,8 @@ Put UTF-8 files in [library/](./library/). Subfolders are supported. Supported e
 
 When the library has no readable documents, you can still chat with Ollama and ask general questions. The assistant explains that the library is empty when a question requires your documents.
 
+You can refer to a document by part of its filename, without the extension. “What is this document about?” can use the only readable file, a document you just viewed, or a single document referenced in the conversation. When several files fit, choose the intended one in the reply. You can also open a file in **Document library** and select **Ask about this document**.
+
 When the documents fit, the app can pass all passages to Ollama. For larger libraries, it ranks shorter passages by how closely they match the question and recent conversation. No embedding model is required. Click a numbered citation to see the source filename, line range, and excerpt used for that reply. The model can still misread or cite the wrong passage, so open the reference when you need to verify a detail.
 
 ## Saved chats
@@ -51,3 +53,7 @@ Documents stay in the project folder. The configured Ollama server receives the 
 By default the app requests the model’s maximum context using Ollama’s runtime `num_ctx` option. The app reads the limit from the model metadata and uses the published [131,072-token limit](https://huggingface.co/openai/gpt-oss-20b/blob/main/config.json) if the metadata omits it. It reserves space for generation and leaves out the oldest turns when they no longer fit. All turns remain visible in the chat.
 
 The maximum context requires more memory on the Ollama Mac. If Ollama reports memory pressure or takes too long to load the model, choose a smaller window in **Settings**. Run `ollama ps` while generating to check what Ollama allocated. [Ollama context documentation](https://docs.ollama.com/context-length)
+
+## Reply logs
+
+While a reply is running, the conversation shows the current stage and elapsed time. Open **Logs** in the top bar for the full timeline, source and context counts, Ollama’s streamed thinking text, and the model load, prompt evaluation, and generation timings reported at completion. The latest reply’s logs remain available for each conversation until you reload the page. [Ollama thinking documentation](https://docs.ollama.com/capabilities/thinking)
