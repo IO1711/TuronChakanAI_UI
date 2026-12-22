@@ -1,0 +1,468 @@
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  ArrowDown, ArrowDownRight, ArrowUp, BookOpen, ChevronRight, Command, Cpu,
+  Download, FileSearch, Files, Layers3, LibraryBig, ListChecks, Menu, MessageSquare,
+  MoreHorizontal, PencilLine, Plus, Search, Settings2, Square, Trash2, X,
+} from 'lucide-react';
+import { DEFAULT_ENDPOINT, MAX_CONTEXT, MODEL } from '../shared/ollama.js';
+import { readNdjson } from '../shared/ndjson.js';
+import { citedSources, Message } from './messages.jsx';
+import { browserHistory, loadHistory, saveHistory } from './history.js';
+import { LibraryPanel, SettingsPanel, SourcePanel } from './panels.jsx';
+import { api, Dialog, IconButton } from './ui.jsx';
+import deskImage from './library-desk.jpg';
+
+const defaults = { endpoint: DEFAULT_ENDPOINT, context: 'max', reasoning: 'low' };
+const starters = [
+  { title: 'Summarize', prompt: 'Summarize the main points in my library.', icon: ListChecks },
+  { title: 'Find a detail', prompt: 'Which document explains ', icon: FileSearch },
+  { title: 'Compare documents', prompt: 'Compare what my documents say about ', icon: Layers3 },
+];
+
+function Welcome({ onPrompt }) {
+  return (
+    <div className="welcome">
+      <section className="welcome-hero">
+        <img src={deskImage} alt="" className="hero-image" />
+        <div className="hero-copy">
+          <span className="hero-icon"><BookOpen size={20} aria-hidden="true" /></span>
+          <h1>Ask your library.</h1>
+          <p>Find answers in your documents, with references you can open and check.</p>
+        </div>
+      </section>
+      <section className="starters" aria-label="Suggested questions">
+        {starters.map(({ title, prompt, icon: Icon }) => (
+          <button type="button" className="starter" key={title} onClick={() => onPrompt(prompt)}>
+            <Icon size={17} aria-hidden="true" />
+            <span>{title}</span>
+            <ArrowDownRight size={15} className="starter-arrow" aria-hidden="true" />
+          </button>
+        ))}
+      </section>
+    </div>
+  );
+}
+
+function modelMessages(messages) {
+  const turns = [];
+  for (let index = messages.length - 3, size = messages.at(-1).content.length; index >= 0; index -= 2) {
+    const [user, answer] = messages.slice(index, index + 2);
+    if (!answer?.content || answer.error) continue;
+    size += user.content.length + answer.content.length;
+    if (size > 900000) break;
+    turns.unshift({ role: user.role, content: user.content }, { role: answer.role, content: answer.content });
+  }
+  turns.push({ role: 'user', content: messages.at(-1).content });
+  return turns;
+}
+
+function downloadChat(chat) {
+  const turns = chat.messages.map((message) => {
+    const refs = message.sources?.map((source) => '- [' + source.id + '] ' + source.path + ', lines ' + source.startLine + '–' + source.endLine);
+    return '## ' + (message.role === 'user' ? 'You' : 'Turon Library') + '\n\n' + message.content
+      + (refs?.length ? '\n\n' + refs.join('\n') : '');
+  });
+  const blob = new Blob(['# ' + chat.title + '\n\n' + turns.join('\n\n') + '\n'], { type: 'text/markdown' });
+  const url = URL.createObjectURL(blob);
+  const link = Object.assign(document.createElement('a'), {
+    href: url, download: (chat.title.replace(/[\\/:*?"<>|]/g, '-').trim().slice(0, 65) || 'conversation') + '.md',
+  });
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export default function App() {
+  const [chats, setChats] = useState([]);
+  const historyWrites = useRef(Promise.resolve());
+  const [selectedId, setSelectedId] = useState(null);
+  const [ready, setReady] = useState(false);
+  const [storageError, setStorageError] = useState('');
+  const [query, setQuery] = useState('');
+  const [draft, setDraft] = useState('');
+  const [editing, setEditing] = useState(null);
+  const [panel, setPanel] = useState(null);
+  const [nameDraft, setNameDraft] = useState('');
+  const [savingDialog, setSavingDialog] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [below, setBelow] = useState(false);
+  const [live, setLive] = useState(null);
+  const [settings, setSettings] = useState(defaults);
+  const [status, setStatus] = useState({ checking: true, connected: false, maximum: MAX_CONTEXT });
+  const [library, setLibrary] = useState({ documents: [], loading: true });
+  const request = useRef(null);
+  const scrollPositions = useRef(new Map());
+  const scroller = useRef(null);
+  const scrollContent = useRef(null);
+  const textarea = useRef(null);
+  const search = useRef(null);
+
+  const selected = chats.find((chat) => chat.id === selectedId);
+  const streaming = live?.chatId === selectedId ? live : null;
+  const pendingReply = streaming?.pendingChange;
+  const messages = selected?.messages ?? [];
+  const hasConversation = !!messages.length;
+  const context = settings.context === 'max' ? status.maximum : Math.min(status.maximum, settings.context);
+  const queryText = query.trim().toLocaleLowerCase();
+  const matchingChats = chats.filter((chat) => !queryText || [chat.title, ...chat.messages.map(({ content }) => content)].some(
+    (value) => value.toLocaleLowerCase().includes(queryText),
+  ));
+
+  const checkConnection = useCallback(async () => {
+    setStatus((state) => ({ ...state, checking: true }));
+    try {
+      setStatus({ ...await api('/api/status'), checking: false });
+    } catch (error) {
+      setStatus({ connected: false, checking: false, maximum: MAX_CONTEXT, error: error.message });
+    }
+  }, []);
+
+  const refreshLibrary = useCallback(async () => {
+    setLibrary((state) => ({ ...state, loading: true }));
+    try {
+      setLibrary({ ...await api('/api/library'), loading: false });
+    } catch (error) {
+      setLibrary((state) => ({ ...state, loading: false, error: error.message }));
+    }
+  }, []);
+
+  useEffect(() => {
+    loadHistory().catch(async (error) => {
+      setStorageError('Could not load the local chat file. ' + error.message + ' Showing the browser backup.');
+      return browserHistory();
+    }).then((saved) => {
+      setChats(saved);
+      try {
+        const lastId = sessionStorage.getItem('turon-active-chat');
+        if (saved.some(({ id }) => id === lastId)) setSelectedId(lastId);
+      } catch {
+        // Chat history is independent of optional session selection.
+      }
+    }).finally(() => setReady(true));
+    api('/api/settings').then(setSettings).catch((error) => setStatus((state) => ({ ...state, error: error.message })));
+    checkConnection();
+    refreshLibrary();
+  }, [checkConnection, refreshLibrary]);
+
+  useEffect(() => {
+    if (ready) {
+      try {
+        sessionStorage.setItem('turon-active-chat', selectedId ?? '');
+      } catch {
+        // Session selection is optional when browser storage is restricted.
+      }
+    }
+  }, [ready, selectedId]);
+
+  useEffect(() => {
+    function keyboard(event) {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k' && !panel) {
+        event.preventDefault();
+        setSidebarOpen(true);
+        requestAnimationFrame(() => search.current?.focus());
+      }
+    }
+    window.addEventListener('keydown', keyboard);
+    return () => window.removeEventListener('keydown', keyboard);
+  }, [panel]);
+
+  useLayoutEffect(() => {
+    const viewport = scroller.current;
+    viewport.scrollTop = scrollPositions.current.get(selectedId) ?? 0;
+    function measure() {
+      setBelow(viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight > 36);
+    }
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(viewport);
+    observer.observe(scrollContent.current);
+    viewport.addEventListener('scroll', measure, { passive: true });
+    return () => {
+      observer.disconnect();
+      viewport.removeEventListener('scroll', measure);
+    };
+  }, [selectedId]);
+
+  useLayoutEffect(() => {
+    const element = textarea.current;
+    element.style.height = '0px';
+    element.style.height = Math.min(element.scrollHeight, 172) + 'px';
+  }, [draft]);
+
+  function commit(change) {
+    const result = historyWrites.current.then(async () => {
+      try {
+        setChats(await saveHistory(change));
+        setStorageError('');
+        return true;
+      } catch (error) {
+        setStorageError(error.message);
+        return false;
+      }
+    });
+    historyWrites.current = result;
+    return result;
+  }
+
+  function chooseChat(id) {
+    setSelectedId(id);
+    setDraft('');
+    setEditing(null);
+    setSidebarOpen(false);
+  }
+
+  function newChat() {
+    chooseChat(null);
+    if (!sidebarOpen) textarea.current.focus({ preventScroll: true });
+  }
+
+  const showSource = useCallback((source) => setPanel({ type: 'source', source }), []);
+  const closePanel = useCallback(() => setPanel(null), []);
+
+  function showLibrary() {
+    setSidebarOpen(false);
+    setPanel({ type: 'library' });
+    refreshLibrary();
+  }
+
+  async function generate(chat, nextMessages, onStarted) {
+    if (request.current || live) return;
+    const controller = new AbortController();
+    request.current = controller;
+    const started = { ...chat, messages: nextMessages };
+    const reply = { id: crypto.randomUUID(), role: 'assistant', content: '', sources: [] };
+    const previousMessageId = chat.messages ? chat.messages.at(-1)?.id ?? '' : null;
+    if (!await commit({ action: 'save', chat: started, previousMessageId })) {
+      request.current = null;
+      return;
+    }
+    onStarted?.();
+    setSelectedId(chat.id);
+    setLive({ chatId: chat.id, message: { ...reply } });
+    refreshLibrary();
+
+    try {
+      const response = await fetch('/api/chat', {
+        method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messages: modelMessages(nextMessages) }),
+      });
+      if (!response.ok) throw new Error((await response.json()).error || 'Could not start the reply.');
+      let completed = false;
+      for await (const event of readNdjson(response.body)) {
+        if (event.type === 'error') throw new Error(event.error);
+        if (event.type === 'sources') {
+          reply.sources = event.sources;
+          reply.phase = 'Waiting for the model';
+        }
+        if (event.type === 'delta') reply.content += event.text;
+        if (event.type === 'done') {
+          reply.reason = event.reason;
+          completed = true;
+        }
+        setLive({ chatId: chat.id, message: { ...reply } });
+      }
+      if (!completed) throw new Error('The reply ended early. You can retry the question.');
+      if (!reply.content.trim()) throw new Error('Ollama returned no answer. Try again or select a lower reasoning effort.');
+    } catch (error) {
+      if (controller.signal.aborted) reply.stopped = true;
+      else reply.error = error.message;
+    } finally {
+      reply.sources = citedSources(reply.content, reply.sources);
+      const change = {
+        action: 'save', chat: { ...started, messages: [...nextMessages, reply] },
+        previousMessageId: nextMessages.at(-1).id,
+      };
+      if (await commit(change)) setLive(null);
+      else setLive({ chatId: chat.id, message: reply, pendingChange: change });
+      request.current = null;
+    }
+  }
+
+  function send(event) {
+    event.preventDefault();
+    const content = draft.trim();
+    if (!content || !ready || request.current || live) return;
+    const title = content.replace(/\s+/g, ' ');
+    const chat = selected ?? { id: crypto.randomUUID(), title: title.length > 54 ? title.slice(0, 54).trimEnd() + '…' : title };
+    const base = editing ? messages.slice(0, messages.findIndex(({ id }) => id === editing)) : messages;
+    const retained = base.at(-1)?.role === 'user' ? base.slice(0, -1) : base;
+    generate(chat, [...retained, { id: crypto.randomUUID(), role: 'user', content }], () => {
+      setDraft('');
+      setEditing(null);
+    });
+  }
+
+  const edit = useCallback((message) => {
+    setEditing(message.id);
+    setDraft(message.content);
+    textarea.current.focus({ preventScroll: true });
+  }, []);
+
+  function retry() {
+    if (selected) generate(selected, messages.at(-1)?.role === 'user' ? messages : messages.slice(0, -1));
+  }
+
+  async function saveReply() {
+    if (streaming?.saving || !pendingReply) return;
+    setLive({ ...streaming, saving: true });
+    if (await commit(pendingReply)) setLive(null);
+    else setLive({ ...streaming, saving: false });
+  }
+
+  function prompt(value) {
+    setDraft(value);
+    textarea.current.focus({ preventScroll: true });
+  }
+
+  async function rename(event) {
+    event.preventDefault();
+    const title = nameDraft.trim();
+    if (!title || !selected || savingDialog) return;
+    setSavingDialog(true);
+    if (await commit({ action: 'rename', id: selectedId, title })) closePanel();
+    setSavingDialog(false);
+  }
+
+  async function deleteChat() {
+    if (!selected || savingDialog) return;
+    setSavingDialog(true);
+    if (await commit({ action: 'delete', id: selectedId })) {
+      scrollPositions.current.delete(selectedId);
+      chooseChat(null);
+      closePanel();
+    }
+    setSavingDialog(false);
+  }
+
+  return (
+    <div className="workspace">
+      {sidebarOpen && <button className="sidebar-overlay" aria-label="Close sidebar" onClick={() => setSidebarOpen(false)} />}
+      <aside className={'sidebar' + (sidebarOpen ? ' sidebar-open' : '')} aria-label="Conversations">
+        <div className="brand">
+          <div className="brand-mark"><LibraryBig size={21} aria-hidden="true" /></div>
+          <div><span className="brand-name">Turon Library</span><span className="brand-subtitle">Document chat</span></div>
+          <IconButton icon={X} label="Close sidebar" className="mobile-close" onClick={() => setSidebarOpen(false)} />
+        </div>
+        <button type="button" className="new-chat" onClick={newChat}><Plus size={18} aria-hidden="true" /> New chat</button>
+        <div className="search-field">
+          <Search size={16} aria-hidden="true" />
+          <input ref={search} placeholder="Search chats" aria-label="Search chats" value={query} onChange={(event) => setQuery(event.target.value)} />
+          {query ? <IconButton icon={X} label="Clear search" onClick={() => setQuery('')} /> : <kbd><Command size={11} aria-hidden="true" />K</kbd>}
+        </div>
+        <button type="button" className="sidebar-link library-link" onClick={showLibrary}>
+          <LibraryBig size={17} aria-hidden="true" /> <span>Document library</span>
+          <span className="side-count">{library.documents.length}</span>
+        </button>
+        <div className="history">
+          <h2>Conversations</h2>
+          {!matchingChats.length && <p className="history-empty">{!ready ? 'Loading chats…' : queryText ? 'No matching chats' : 'Your chats will appear here.'}</p>}
+          <nav aria-label="Chat history">
+            {matchingChats.map((chat) => (
+              <button type="button" key={chat.id} className={'history-chat' + (chat.id === selectedId ? ' selected' : '')} aria-current={chat.id === selectedId ? 'page' : undefined} title={chat.title} onClick={() => chooseChat(chat.id)}>
+                <MessageSquare size={15} aria-hidden="true" /><span>{chat.title}</span>
+                {live?.chatId === chat.id && !live.pendingChange && <span className="running-dot" aria-label="Generating" />}
+              </button>
+            ))}
+          </nav>
+        </div>
+        <div className="sidebar-footer">
+          <button type="button" className="sidebar-link" onClick={() => { setSidebarOpen(false); setPanel({ type: 'settings' }); }}>
+            <Settings2 size={17} aria-hidden="true" /><span>Settings</span><ChevronRight size={15} aria-hidden="true" />
+          </button>
+        </div>
+      </aside>
+
+      <main className="main">
+        <header className="topbar">
+          <IconButton icon={Menu} label="Open sidebar" className="mobile-menu" onClick={() => setSidebarOpen(true)} />
+          <div className="top-title"><MessageSquare size={17} aria-hidden="true" /><span>{selected?.title ?? 'New conversation'}</span></div>
+          {selected && <IconButton icon={MoreHorizontal} label="Conversation options" onClick={() => setPanel({ type: 'options' })} />}
+          <div className="top-actions">
+            <button type="button" className="top-library" onClick={showLibrary}><Files size={16} aria-hidden="true" /><span>Library</span></button>
+            <button type="button" className="connection-badge" title={status.error ?? 'Ollama connection settings'} onClick={() => setPanel({ type: 'settings' })}>
+              <i className={'status-dot ' + (status.connected ? 'online' : '')} />
+              <span>{status.checking ? 'Connecting…' : status.connected ? 'Ollama connected' : 'Ollama offline'}</span>
+            </button>
+          </div>
+        </header>
+        <div className="main-body">
+          <div ref={scroller} className="scroll-view" onScroll={(event) => scrollPositions.current.set(selectedId, event.currentTarget.scrollTop)}>
+            <div ref={scrollContent} className={hasConversation ? 'scroll-content' : 'scroll-content empty-view'}>
+              {!hasConversation ? <Welcome onPrompt={prompt} /> : (
+                <div className="transcript">
+                  {messages.map((message, index) => (
+                    <Message key={message.id} message={message} onEdit={edit} onRetry={retry} onSource={showSource}
+                      editable={!live && index >= messages.length - 2} retryable={!live && index === messages.length - 1} />
+                  ))}
+                  {streaming && <Message message={streaming.message} live={!pendingReply} onSource={showSource} />}
+                  {pendingReply && (
+                    <div className="reply-actions">
+                      <button type="button" className="secondary-button" onClick={saveReply} disabled={streaming.saving}>Retry saving reply</button>
+                      <button type="button" className="text-button" onClick={() => { setLive(null); setStorageError(''); }} disabled={streaming.saving}>Discard unsaved reply</button>
+                    </div>
+                  )}
+                  {!live && messages.at(-1)?.role === 'user' && <button type="button" className="secondary-button resume" onClick={retry}>Retry answer</button>}
+                </div>
+              )}
+            </div>
+          </div>
+          <div className="composer-area">
+            {below && hasConversation && <button type="button" className="jump-button" onClick={() => scroller.current.scrollTo({ top: scroller.current.scrollHeight, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' })}><ArrowDown size={15} aria-hidden="true" /> Go to bottom</button>}
+            {storageError && <p className="storage-notice" role="alert">{storageError}</p>}
+            <form className="composer" onSubmit={send}>
+              {editing && <div className="editing-row">Editing message <IconButton icon={X} label="Cancel edit" onClick={() => { setEditing(null); setDraft(''); }} /></div>}
+              <textarea
+                ref={textarea} rows={1} aria-label="Message"
+                placeholder="Ask a question about your documents…"
+                value={draft} onChange={(event) => setDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
+                    event.preventDefault();
+                    event.currentTarget.form.requestSubmit();
+                  }
+                }}
+              />
+              <div className="composer-toolbar">
+                <button type="button" className="model-chip" onClick={() => setPanel({ type: 'settings' })} title={context.toLocaleString() + ' token context window'}>
+                  <Cpu size={15} aria-hidden="true" /> {MODEL}<span>{Math.round(context / 1024)}K context</span>
+                </button>
+                {streaming && !pendingReply
+                  ? <IconButton icon={Square} label="Stop generation" className="send-button stop-button" onClick={() => request.current?.abort()} />
+                  : <button type="submit" className="send-button" aria-label="Send message" title={live?.pendingChange ? 'Save or discard the unsaved reply first' : live ? 'Another chat is generating' : 'Send message'} disabled={!draft.trim() || !!live || !ready}><ArrowUp size={19} aria-hidden="true" /></button>}
+              </div>
+            </form>
+            <div className="composer-caption"><span>Answers cite your library documents.</span><span><kbd>Shift</kbd> + <kbd>Enter</kbd> for a new line</span></div>
+          </div>
+        </div>
+      </main>
+
+      {panel?.type === 'settings' && <SettingsPanel value={settings} status={status} close={closePanel} checkConnection={checkConnection} onSave={(saved) => { setSettings(saved); checkConnection(); }} />}
+      {panel?.type === 'library' && <LibraryPanel library={library} close={closePanel} refresh={refreshLibrary} />}
+      {panel?.type === 'source' && <SourcePanel source={panel.source} close={closePanel} />}
+      {panel?.type === 'options' && selected && (
+        <Dialog title="Conversation options" close={closePanel}>
+          <div className="option-list">
+            <button type="button" className="option" onClick={() => { setNameDraft(selected.title); setPanel({ type: 'rename' }); }}><PencilLine size={17} /> Rename chat</button>
+            <button type="button" className="option" onClick={() => { downloadChat(selected); closePanel(); }}><Download size={17} /> Export Markdown</button>
+            <button type="button" className="option danger-text" disabled={!!streaming} onClick={() => setPanel({ type: 'delete' })}><Trash2 size={17} /> Delete chat</button>
+          </div>
+        </Dialog>
+      )}
+      {panel?.type === 'rename' && selected && (
+        <Dialog key="rename" title="Rename chat" close={closePanel}>
+          <form className="settings-form" onSubmit={rename}>
+            <label>Chat name<input autoFocus value={nameDraft} onChange={(event) => setNameDraft(event.target.value)} maxLength={140} required /></label>
+            {storageError && <p className="message-error" role="alert">{storageError}</p>}
+            <footer className="dialog-actions"><button type="button" className="secondary-button" onClick={closePanel}>Cancel</button><button className="primary-button" disabled={savingDialog}>Save name</button></footer>
+          </form>
+        </Dialog>
+      )}
+      {panel?.type === 'delete' && selected && (
+        <Dialog key="delete" title="Delete chat?" close={closePanel}>
+          <p className="delete-copy">“{selected.title}” will be removed from your saved chat history.</p>
+          {storageError && <p className="message-error" role="alert">{storageError}</p>}
+          <footer className="dialog-actions"><button type="button" className="secondary-button" onClick={closePanel}>Cancel</button><button type="button" className="danger-button" disabled={savingDialog} onClick={deleteChat}>Delete chat</button></footer>
+        </Dialog>
+      )}
+    </div>
+  );
+}
