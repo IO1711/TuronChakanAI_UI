@@ -119,10 +119,20 @@ export function createLibrary(root) {
   return { root, refresh };
 }
 
+const queryWords = new Set('doc docs document documents file files report reports explain explains mention mentions discuss discusses cover covers describe describes'.split(' '));
+
 export function rankPassages(passages, question, earlierQuestions) {
   const query = new Map();
   for (const [text, weight] of [...earlierQuestions.map((text) => [text, 0.25]), [question, 1]]) {
-    for (const term of searchTerms(text)) query.set(term, weight);
+    for (const term of searchTerms(text)) {
+      if (queryWords.has(term)) continue;
+      query.set(term, weight);
+      // Match simple English plurals such as "loans" against "loan" in the text or title.
+      if (/^[a-z]{3,}s$/.test(term) && !term.endsWith('ss')) {
+        const singular = term.slice(0, -1);
+        query.set(singular, Math.max(query.get(singular) ?? 0, weight * 0.8));
+      }
+    }
   }
   const frequency = new Map();
   for (const passage of passages) {

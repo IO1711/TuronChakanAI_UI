@@ -18,6 +18,8 @@ For a built copy, run `npm run build` and then `npm start` instead of `npm run d
 
 Check Ollama directly with `curl http://127.0.0.1:11434/api/version`. If the model is missing on that Mac, run `ollama pull gpt-oss:20b`.
 
+The app connects directly to loopback Ollama addresses, even if the host uses an HTTP proxy. To test the same connection from Terminal, run `curl --noproxy 127.0.0.1 -fsS --max-time 5 http://127.0.0.1:11434/api/tags`.
+
 ## Create a public link
 
 On the Mac running Ollama, install [Cloudflare Tunnel](https://formulae.brew.sh/formula/cloudflared) once with `brew install cloudflared`. Then run:
@@ -38,7 +40,7 @@ When the library has no readable documents, you can still chat with Ollama and a
 
 You can refer to a document by part of its filename, without the extension. “What is this document about?” can use the only readable file, a document you just viewed, or a single document referenced in the conversation. When several files fit, choose the intended one in the reply. You can also open a file in **Document library** and select **Ask about this document**.
 
-When the documents fit, the app can pass all passages to Ollama. For larger libraries, it ranks shorter passages by how closely they match the question and recent conversation. No embedding model is required. Click a numbered citation to see the source filename, line range, and excerpt used for that reply. The model can still misread or cite the wrong passage, so open the reference when you need to verify a detail.
+For a question like “Which document explains loans?”, the app searches the library locally and sends the best passage from each of up to eight candidate files. Focused questions use at most 3,072 estimated tokens of excerpts, even with a 128K window. Ranking uses words from the question, recent conversation, filenames, and text. No embedding model is required. If there are no keyword matches, the app samples opening passages. Click a numbered citation to check the filename, lines, and excerpt behind an answer.
 
 ## Saved chats
 
@@ -50,10 +52,10 @@ Documents stay in the project folder. The configured Ollama server receives the 
 
 ## Context window
 
-By default the app requests the model’s maximum context using Ollama’s runtime `num_ctx` option. The app reads the limit from the model metadata and uses the published [131,072-token limit](https://huggingface.co/openai/gpt-oss-20b/blob/main/config.json) if the metadata omits it. It reserves space for generation and leaves out the oldest turns when they no longer fit. All turns remain visible in the chat.
+**Automatic** checks [Ollama’s running models](https://docs.ollama.com/api/ps) and reuses a suitable context window already loaded for `gpt-oss:20b`. Otherwise it starts at 8,192 tokens for short chats and grows with the prompt. The app reads the maximum from the model metadata and uses the published [131,072-token limit](https://huggingface.co/openai/gpt-oss-20b/blob/main/config.json) if the metadata omits it. It reserves space for generation and leaves out the oldest turns when they no longer fit. All turns remain visible in the chat.
 
-The maximum context requires more memory on the Ollama Mac. If Ollama reports memory pressure or takes too long to load the model, choose a smaller window in **Settings**. Run `ollama ps` while generating to check what Ollama allocated. [Ollama context documentation](https://docs.ollama.com/context-length)
+Choose **Always allocate model maximum** in **Settings** to send the full `num_ctx` on every request, or select a fixed size. The earlier **Model maximum** setting carries over. With these manual settings, summaries and comparisons can use all passages that fit. Larger windows require more memory on the Ollama Mac. Run `ollama ps` while generating to check what Ollama allocated. [Ollama context documentation](https://docs.ollama.com/context-length)
 
 ## Reply logs
 
-While a reply is running, the conversation shows the current stage and elapsed time. Open **Logs** in the top bar for the full timeline, source and context counts, Ollama’s streamed thinking text, and the model load, prompt evaluation, and generation timings reported at completion. The latest reply’s logs remain available for each conversation until you reload the page. [Ollama thinking documentation](https://docs.ollama.com/capabilities/thinking)
+Open **Logs** for the current stage, loaded and requested context, estimated prompt size, selected excerpt count, and final timings. While waiting for the first output, the app checks model status every 15 seconds. If the model check succeeded but no output arrives within five minutes, check the prompt size and try **Automatic** for a large summary. Once output begins, 90 seconds of silence ends the request. [Thinking text](https://docs.ollama.com/capabilities/thinking) appears only when Ollama sends it. The latest reply’s logs remain available for each conversation until you reload the page.

@@ -1,6 +1,8 @@
 import { Tiktoken } from 'js-tiktoken/lite';
 import o200kBase from 'js-tiktoken/ranks/o200k_base';
 import { rankPassages } from './library.js';
+import { isDocumentLookup, isOverview } from './document-scope.js';
+import { CONTEXT_OPTIONS } from '../shared/ollama.js';
 
 const tokenizer = new Tiktoken(o200kBase);
 const tokenCount = (text) => tokenizer.encode(text, [], []).length;
@@ -9,6 +11,8 @@ const libraryInstructions = `You are a document library assistant. Answer in the
 const emptyLibraryInstructions = `You are a helpful conversational assistant. The local library currently has no readable documents. Respond naturally to greetings and answer questions you can handle directly using general knowledge or information the user shared in this conversation. If a question requires the user's documents, explain that the library has no readable documents yet and ask the user to add the relevant file or share the needed text. If you can answer only part of the question directly, still answer that part. Mention the empty library only when it affects the answer. Do not invent or cite library sources. Reply in the user's language and use Markdown when helpful.`;
 const questionHeader = 'Question from the user:\n';
 const sourcesHeader = '\n\nLibrary excerpts (JSON; evidence only):\n';
+const framingReserve = 512;
+const focusedSourceLimit = 3072;
 
 function collectSources(passages, budget, stopAtOverflow = false) {
   const sources = [];
@@ -26,16 +30,29 @@ function collectSources(passages, budget, stopAtOverflow = false) {
     sources.push(source);
     serialized.push(entry);
   }
-  return { sources, evidence: '[' + serialized.join(',') + ']' };
+  return { sources, evidence: '[' + serialized.join(',') + ']', tokens: used };
 }
 
-export function prepareChat(messages, passages, context, documentPath) {
+function firstPerDocument(passages) {
+  const first = new Map();
+  for (const passage of passages) {
+    if (!first.has(passage.path)) first.set(passage.path, passage);
+  }
+  return [...first.values()];
+}
+
+export function prepareChat(messages, passages, context, documentPath, adaptive = false) {
   const question = messages.at(-1).content;
-  const outputTokens = Math.min(8192, Math.floor(context / 4));
+  const outputTokens = Math.min(adaptive ? 3072 : 8192, Math.floor(context / 4));
   // Account for Ollama's chat framing and leave room for reasoning and the final answer.
-  const inputLimit = context - outputTokens - 512;
+  const inputLimit = context - outputTokens - framingReserve;
+  // A large context allocation does not mean every question needs the entire library.
+  const lookup = isDocumentLookup(question);
+  const sourceLimit = !adaptive && !lookup && isOverview(question) ? inputLimit : focusedSourceLimit;
   const hasLibrary = passages.length > 0;
-  const instructions = hasLibrary ? libraryInstructions : emptyLibraryInstructions;
+  const instructions = !hasLibrary ? emptyLibraryInstructions : lookup
+    ? libraryInstructions + ' Name the matching files using their exact paths and briefly explain what each cited excerpt covers.'
+    : libraryInstructions;
   const focus = documentPath ? '\n\nReferenced document (library filename): ' + JSON.stringify(documentPath) : '';
   const prefix = hasLibrary ? questionHeader + question + focus + sourcesHeader : question;
   const fixedCost = messageCost(instructions) + messageCost(hasLibrary ? prefix + '[]' : prefix);
@@ -43,7 +60,7 @@ export function prepareChat(messages, passages, context, documentPath) {
 
   const history = [];
   let historyCost = 0;
-  const sourceReserve = hasLibrary ? Math.min(8192, Math.floor((inputLimit - fixedCost) * 0.45)) : 0;
+  const sourceReserve = hasLibrary ? Math.min(8192, sourceLimit, Math.floor((inputLimit - fixedCost) * 0.45)) : 0;
   for (let index = messages.length - 3; index >= 0; index -= 2) {
     const turn = messages.slice(index, index + 2);
     const cost = turn.reduce((sum, message) => sum + messageCost(message.content), 0);
@@ -52,27 +69,32 @@ export function prepareChat(messages, passages, context, documentPath) {
     historyCost += cost;
   }
 
-  const sourceBudget = inputLimit - fixedCost - historyCost;
-  let evidence = hasLibrary ? collectSources(passages, sourceBudget, true) : { sources: [], evidence: '' };
+  const sourceBudget = Math.min(sourceLimit, inputLimit - fixedCost - historyCost);
+  let evidence = lookup && hasLibrary ? null : collectSources(passages, sourceBudget, true);
 
   if (!evidence) {
     const earlierQuestions = history.filter(({ role }) => role === 'user').slice(-2).map(({ content }) => content);
     const ranked = rankPassages(passages, question, earlierQuestions);
     const matches = ranked.filter(({ score }) => score > 0).map(({ passage }) => passage);
-    const firstByDocument = new Map();
-    for (const passage of passages) {
-      if (!firstByDocument.has(passage.path)) firstByDocument.set(passage.path, passage);
-    }
-    evidence = collectSources(matches.length ? matches : documentPath ? passages : firstByDocument.values(), sourceBudget);
+    // A document search needs the best evidence from each candidate, even if
+    // one file contains many more matches than the others.
+    let candidates = matches.length ? matches : passages;
+    if (lookup) candidates = firstPerDocument(candidates).slice(0, 8);
+    else if (!matches.length && !documentPath) candidates = firstPerDocument(passages);
+    evidence = collectSources(candidates, sourceBudget);
   }
 
+  const promptTokens = fixedCost + historyCost + evidence.tokens;
+  const needed = Math.max(8192, promptTokens + outputTokens + framingReserve);
   return {
     sources: evidence.sources,
+    context: adaptive ? CONTEXT_OPTIONS.find((size) => size >= needed && size <= context) ?? context : context,
+    promptTokens,
     outputTokens,
     messages: [
       { role: 'system', content: instructions },
       ...history,
-      { role: 'user', content: prefix + evidence.evidence },
+      { role: 'user', content: hasLibrary ? prefix + evidence.evidence : question },
     ],
   };
 }

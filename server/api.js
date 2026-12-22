@@ -2,8 +2,11 @@ import { once } from 'node:events';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { request as requestHttp } from 'node:http';
+import { request as requestHttps } from 'node:https';
+import { Readable } from 'node:stream';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
-import { CONTEXT_OPTIONS, DEFAULT_ENDPOINT, MAX_CONTEXT, MODEL, REASONING_OPTIONS } from '../shared/ollama.js';
+import { CONTEXT_OPTIONS, DEFAULT_CONTEXT, DEFAULT_ENDPOINT, FULL_CONTEXT, MAX_CONTEXT, MODEL, REASONING_OPTIONS } from '../shared/ollama.js';
 import { readNdjson } from '../shared/ndjson.js';
 import { prepareChat } from './context.js';
 import { resolveDocuments } from './document-scope.js';
@@ -33,6 +36,11 @@ async function readJson(req, maxBytes = 8 * 1024 * 1024) {
   }
 }
 
+const ollamaStartupMs = 300_000;
+const ollamaIdleMs = 90_000;
+
+class OllamaIdleError extends Error {}
+
 function validateSettings({ endpoint, context, reasoning } = {}) {
   let url;
   try {
@@ -43,9 +51,10 @@ function validateSettings({ endpoint, context, reasoning } = {}) {
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
     throw new Error('Use an HTTP or HTTPS address without credentials, a query, or a fragment.');
   }
-  if (context !== 'max' && !CONTEXT_OPTIONS.includes(context)) throw new Error('Select a supported context size.');
+  const contextMode = context === 'max' ? FULL_CONTEXT : context;
+  if (![DEFAULT_CONTEXT, FULL_CONTEXT, ...CONTEXT_OPTIONS].includes(contextMode)) throw new Error('Select a supported context size.');
   if (!REASONING_OPTIONS.includes(reasoning)) throw new Error('Select a supported reasoning level.');
-  return { endpoint: url.href.replace(/\/+$/, ''), context, reasoning };
+  return { endpoint: url.href.replace(/\/+$/, ''), context: contextMode, reasoning };
 }
 
 function createSettings(root) {
@@ -57,7 +66,7 @@ function createSettings(root) {
         return validateSettings(JSON.parse(await readFile(path, 'utf8')));
       } catch (error) {
         if (error.code !== 'ENOENT') throw error;
-        return validateSettings({ endpoint: process.env.OLLAMA_BASE_URL || DEFAULT_ENDPOINT, context: 'max', reasoning: 'low' });
+        return validateSettings({ endpoint: process.env.OLLAMA_BASE_URL || DEFAULT_ENDPOINT, context: DEFAULT_CONTEXT, reasoning: 'low' });
       }
     },
     async set(input) {
@@ -71,19 +80,47 @@ function createSettings(root) {
   };
 }
 
-async function ollamaPost(settings, path, data, signal) {
+function requestLoopback(url, options, body) {
+  const request = url.protocol === 'https:' ? requestHttps : requestHttp;
+  return new Promise((resolve, reject) => {
+    const outgoing = request(url, { ...options, agent: false, autoSelectFamily: true }, (incoming) => {
+      const status = incoming.statusCode;
+      if (status < 200 || status > 599) {
+        incoming.resume();
+        reject(new Error('Unexpected HTTP status ' + status));
+        return;
+      }
+      const empty = [204, 205, 304].includes(status);
+      if (empty) incoming.resume();
+      resolve(new Response(empty ? null : Readable.toWeb(incoming), { status }));
+    });
+    outgoing.once('error', reject);
+    outgoing.end(body);
+  });
+}
+
+async function ollamaRequest(settings, path, signal, data) {
+  const url = new URL(settings.endpoint + path);
+  const body = JSON.stringify(data);
+  const options = {
+    method: body ? 'POST' : 'GET',
+    headers: body ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) } : {},
+    signal,
+  };
   let response;
   try {
-    response = await fetch(settings.endpoint + path, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(data),
-      redirect: 'error',
-      signal,
-    });
+    // The app and Ollama commonly run on the same Mac, even for public visitors.
+    response = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+      ? await requestLoopback(url, options, body)
+      : await fetch(url, { ...options, body, redirect: 'error' });
   } catch (error) {
-    if (signal.aborted && error.name !== 'TimeoutError') throw error;
-    throw new Error('Could not reach Ollama at ' + settings.endpoint + '. Check that Ollama is running and verify the address in Settings.');
+    if (signal.aborted && signal.reason?.name !== 'TimeoutError') throw signal.reason;
+    const cause = error.cause ?? error;
+    if (signal.aborted || cause.code === 'UND_ERR_HEADERS_TIMEOUT') {
+      throw new OllamaIdleError('Ollama timed out while waiting for ' + path + ' to respond.');
+    }
+    const detail = cause.code ? ' (' + cause.code + ')' : '';
+    throw new Error('Could not reach Ollama at ' + settings.endpoint + path + detail + '. Check that Ollama is running on the app server and verify the address in Settings.');
   }
 
   if (!response.ok) {
@@ -97,11 +134,26 @@ async function ollamaPost(settings, path, data, signal) {
 }
 
 async function modelContext(settings, signal) {
-  const response = await ollamaPost(settings, '/api/show', { model: MODEL }, signal);
+  const response = await ollamaRequest(settings, '/api/show', signal, { model: MODEL });
   const { model_info: info, details } = await response.json();
   const architecture = info?.['general.architecture'] ?? details?.family;
   const reported = info?.[architecture + '.context_length'];
   return Number.isSafeInteger(reported) && reported >= 2048 ? reported : MAX_CONTEXT;
+}
+
+async function runningModel(settings, signal) {
+  try {
+    const check = AbortSignal.any([signal, AbortSignal.timeout(1500)]);
+    const response = await ollamaRequest(settings, '/api/ps', check);
+    const { models } = await response.json();
+    const model = models.find(({ name, model }) => name === MODEL || model === MODEL);
+    if (!model) return { modelState: 'not loaded' };
+    const loadedContext = model.context_length;
+    return { modelState: 'loaded', loadedContext: Number.isSafeInteger(loadedContext) && loadedContext > 0 ? loadedContext : undefined };
+  } catch {
+    // /api/ps is optional. A proxy or older server may only expose show and chat.
+    return { modelState: 'unknown' };
+  }
 }
 
 function validateMessages(messages) {
@@ -169,53 +221,104 @@ async function streamChat(req, res, settingsStore, library, disconnected) {
   await progress('Checking the model in Ollama', {
     model: MODEL, documents: documents.length, passages: passages.length, unreadable: skipped.length,
   });
-  const maximum = await modelContext(settings, AbortSignal.any([disconnected, AbortSignal.timeout(7000)]));
-  const context = settings.context === 'max' ? maximum : Math.min(maximum, settings.context);
-  await progress('Preparing the prompt', { context, reasoning: settings.reasoning });
+  const [maximum, running] = await Promise.all([
+    modelContext(settings, AbortSignal.any([disconnected, AbortSignal.timeout(7000)])),
+    runningModel(settings, disconnected),
+  ]);
+  const limit = typeof settings.context === 'number' ? Math.min(maximum, settings.context) : maximum;
+  await progress('Preparing the prompt', { ...running, contextLimit: limit, reasoning: settings.reasoning });
   await yieldToEventLoop();
   disconnected.throwIfAborted();
-  const prepared = prepareChat(messages, passages, context, document?.path);
+  const automatic = settings.context === DEFAULT_CONTEXT;
+  const prepared = prepareChat(messages, passages, limit, document?.path, automatic);
+  // Match a warm runner without expanding the prompt to fill its context window.
+  const context = automatic && running.loadedContext >= prepared.context && running.loadedContext <= limit
+    ? running.loadedContext : prepared.context;
   await progress('Waiting for Ollama’s first output', {
+    context,
+    promptTokens: prepared.promptTokens,
     excerpts: prepared.sources.length,
     historyTurns: (prepared.messages.length - 2) / 2,
     responseBudget: prepared.outputTokens,
   });
-  const upstream = await ollamaPost(settings, '/api/chat', {
-    model: MODEL,
-    messages: prepared.messages,
-    stream: true,
-    think: settings.reasoning,
-    options: { num_ctx: context, num_predict: prepared.outputTokens },
-  }, disconnected);
-
-  await emit({ type: 'sources', sources: prepared.sources });
-  let complete = false;
+  const idle = new AbortController();
+  const signal = AbortSignal.any([disconnected, idle.signal]);
   let receivedThinking = false;
   let receivedAnswer = false;
-  for await (const chunk of readNdjson(upstream.body)) {
-    if (chunk.error) throw new Error(chunk.error);
-    if (chunk.message?.thinking) {
-      if (!receivedThinking) {
-        receivedThinking = true;
-        await progress('Receiving model thinking');
+  let timer = setTimeout(() => {
+    idle.abort(new OllamaIdleError('Ollama passed the model check, but /api/chat sent no output in 5 minutes. Check the prompt size in Logs and run ollama ps on the host.'));
+  }, ollamaStartupMs);
+
+  // Keep the browser and any tunnel active during loading and prompt evaluation.
+  // Status checks must never extend Ollama's deadline.
+  let lastStatus;
+  const heartbeat = setInterval(async () => {
+    const status = await runningModel(settings, signal);
+    if (signal.aborted || receivedThinking || receivedAnswer || res.writableEnded) return;
+    const stage = status.modelState === 'loaded' ? 'Model loaded, waiting for first output'
+      : status.modelState === 'not loaded' ? 'Waiting for Ollama to load the model'
+      : 'Waiting for Ollama’s first output';
+    try {
+      if (stage !== lastStatus) await progress(stage, status);
+      else await emit({ type: 'heartbeat' });
+      lastStatus = stage;
+    } catch (error) {
+      idle.abort(error);
+    }
+  }, 15_000);
+
+  try {
+    const upstream = await ollamaRequest(settings, '/api/chat', signal, {
+      model: MODEL,
+      messages: prepared.messages,
+      stream: true,
+      think: settings.reasoning,
+      options: { num_ctx: context, num_predict: prepared.outputTokens },
+    });
+
+    await progress('Ollama opened the stream');
+    await emit({ type: 'sources', sources: prepared.sources });
+    for await (const chunk of readNdjson(upstream.body)) {
+      if (chunk.error) throw new Error(chunk.error);
+      if (chunk.message?.thinking || chunk.message?.content) {
+        if (!receivedThinking && !receivedAnswer) {
+          clearInterval(heartbeat);
+          clearTimeout(timer);
+          timer = setTimeout(() => {
+            idle.abort(new OllamaIdleError('Ollama stopped sending output for 90 seconds. You can retry this reply.'));
+          }, ollamaIdleMs);
+        } else {
+          timer.refresh();
+        }
       }
-      await emit({ type: 'thinking', text: chunk.message.thinking });
-    }
-    if (chunk.message?.content) {
-      if (!receivedAnswer) {
-        receivedAnswer = true;
-        await progress('Streaming the answer');
+      if (chunk.message?.thinking) {
+        if (!receivedThinking) {
+          receivedThinking = true;
+          await progress('Receiving model thinking');
+        }
+        await emit({ type: 'thinking', text: chunk.message.thinking });
       }
-      await emit({ type: 'delta', text: chunk.message.content });
+      if (chunk.message?.content) {
+        if (!receivedAnswer) {
+          receivedAnswer = true;
+          await progress('Streaming the answer');
+        }
+        await emit({ type: 'delta', text: chunk.message.content });
+      }
+      if (chunk.done) {
+        await emit({ type: 'done', reason: chunk.done_reason, metrics: chatMetrics(chunk) });
+        res.end();
+        return;
+      }
     }
-    if (chunk.done) {
-      await emit({ type: 'done', reason: chunk.done_reason, metrics: chatMetrics(chunk) });
-      complete = true;
-      break;
-    }
+    throw new Error('Ollama closed the stream before completing the reply. You can retry the question.');
+  } catch (error) {
+    if (idle.signal.aborted) throw idle.signal.reason;
+    throw error;
+  } finally {
+    clearInterval(heartbeat);
+    clearTimeout(timer);
   }
-  if (!complete) throw new Error('Ollama closed the stream before completing the reply. You can retry the question.');
-  res.end();
 }
 
 export function localApi(sharing) {
@@ -292,7 +395,9 @@ export function localApi(sharing) {
         sendJson(res, 404, { error: 'Unknown API endpoint.' });
       } catch (error) {
         if (signal.aborted || res.writableEnded) return;
-        const detail = sharing ? 'The host app could not complete this request. Try again or contact the host.' : error.message;
+        const detail = sharing && !(error instanceof OllamaIdleError)
+          ? 'The host app could not complete this request. Try again or contact the host.'
+          : error.message;
         if (res.headersSent) res.end(JSON.stringify({ type: 'error', error: detail }) + '\n');
         else sendJson(res, 400, { error: detail });
       }

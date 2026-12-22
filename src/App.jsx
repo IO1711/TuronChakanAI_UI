@@ -4,7 +4,7 @@ import {
   Download, FileSearch, Files, Layers3, LibraryBig, ListChecks, Menu, MessageSquare,
   MoreHorizontal, PencilLine, Plus, Search, Settings2, Square, Terminal, Trash2, X,
 } from 'lucide-react';
-import { DEFAULT_ENDPOINT, MAX_CONTEXT, MODEL } from '../shared/ollama.js';
+import { DEFAULT_CONTEXT, DEFAULT_ENDPOINT, MAX_CONTEXT, MODEL } from '../shared/ollama.js';
 import { readNdjson } from '../shared/ndjson.js';
 import { citedSources, Message } from './messages.jsx';
 import { browserHistory, loadHistory, saveHistory } from './history.js';
@@ -13,7 +13,7 @@ import { LibraryPanel, SettingsPanel, SourcePanel } from './panels.jsx';
 import { api, Dialog, IconButton } from './ui.jsx';
 import deskImage from './library-desk.jpg';
 
-const defaults = { endpoint: DEFAULT_ENDPOINT, context: 'max', reasoning: 'low' };
+const defaults = { endpoint: DEFAULT_ENDPOINT, context: DEFAULT_CONTEXT, reasoning: 'low' };
 const starters = [
   { title: 'Summarize', prompt: 'Summarize the main points in my library.', icon: ListChecks },
   { title: 'Find a detail', prompt: 'Which document explains ', icon: FileSearch },
@@ -106,7 +106,8 @@ export default function App() {
   const trace = traces.get(selectedId);
   const messages = selected?.messages ?? [];
   const hasConversation = !!messages.length || !!streaming;
-  const context = settings.context === 'max' ? status.maximum : Math.min(status.maximum, settings.context);
+  const context = typeof settings.context === 'number' ? Math.min(status.maximum, settings.context) : status.maximum;
+  const automaticContext = settings.context === DEFAULT_CONTEXT;
   const shared = settings.shared;
   const SettingsControl = shared ? 'span' : 'button';
   const openSettings = shared ? undefined : () => setPanel({ type: 'settings' });
@@ -249,7 +250,14 @@ export default function App() {
     const reply = { id: crypto.randomUUID(), role: 'assistant', content: '', sources: [] };
     const trace = { startedAt: performance.now(), entries: [], thinking: '' };
     let frame;
+    let waitTimer;
     let finishing = false;
+    const watchForReply = () => {
+      clearTimeout(waitTimer);
+      waitTimer = setTimeout(() => {
+        controller.abort(new DOMException('The browser stopped receiving updates from the app server. You can retry the reply.', 'TimeoutError'));
+      }, 105000);
+    };
     const log = (stage, detail, serverMs) => {
       trace.entries.push({ stage, detail, serverMs, atMs: performance.now() - trace.startedAt });
     };
@@ -286,6 +294,7 @@ export default function App() {
       publish();
       const previous = nextMessages.findLast((message) => message.role === 'assistant' && !message.error && (message.document || message.sources?.length));
       const previousDocuments = previous?.document ? [previous.document] : previous?.sources?.map(({ path }) => path);
+      watchForReply();
       const response = await fetch('/api/chat', {
         method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -297,6 +306,8 @@ export default function App() {
       if (!response.ok) throw new Error((await response.json()).error || 'Could not start the reply.');
       let completed = false;
       for await (const event of readNdjson(response.body)) {
+        watchForReply();
+        if (event.type === 'heartbeat') continue;
         if (event.type === 'error') throw new Error(event.error);
         if (event.type === 'progress') log(event.stage, event.detail, event.serverMs);
         if (event.type === 'library') setLibrary((state) => ({ ...state, count: event.documents }));
@@ -310,21 +321,23 @@ export default function App() {
           trace.metrics = event.metrics;
           if (event.reason !== 'clarification') log('Ollama finished generating', event.reason ? { reason: event.reason } : undefined);
           completed = true;
+          break;
         }
         frame ??= requestAnimationFrame(publish);
       }
       if (!completed) throw new Error('The reply ended early. You can retry the question.');
       if (!reply.content.trim()) throw new Error('Ollama returned no answer. Try again or select a lower reasoning effort.');
     } catch (error) {
-      if (controller.signal.aborted) {
+      if (controller.signal.aborted && controller.signal.reason?.name !== 'TimeoutError') {
         reply.stopped = true;
         log('Generation stopped');
       } else {
-        reply.error = error.message;
-        trace.error = error.message;
+        reply.error = controller.signal.reason?.message ?? error.message;
+        trace.error = reply.error;
         log('Reply failed');
       }
     } finally {
+      clearTimeout(waitTimer);
       if (frame !== undefined) cancelAnimationFrame(frame);
       finishing = true;
       reply.sources = citedSources(reply.content, reply.sources);
@@ -521,8 +534,8 @@ export default function App() {
                 }}
               />
               <div className="composer-toolbar">
-                <SettingsControl type={shared ? undefined : 'button'} className="model-chip" onClick={openSettings} title={context.toLocaleString() + ' token context window'}>
-                  <Cpu size={15} aria-hidden="true" /> {MODEL}<span>{Math.round(context / 1024)}K context</span>
+                <SettingsControl type={shared ? undefined : 'button'} className="model-chip" onClick={openSettings} title={context.toLocaleString() + (automaticContext ? ' token context limit' : ' token context window')}>
+                  <Cpu size={15} aria-hidden="true" /> {MODEL}<span>{automaticContext ? 'Auto context' : Math.round(context / 1024) + 'K context'}</span>
                 </SettingsControl>
                 {streaming && !pendingReply && !streaming.finishing
                   ? <IconButton icon={Square} label="Stop generation" className="send-button stop-button" onClick={() => request.current?.abort()} />

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { ArrowLeft, ArrowRight, FileText, FolderOpen, RefreshCw } from 'lucide-react';
-import { CONTEXT_OPTIONS, MODEL, REASONING_OPTIONS } from '../shared/ollama.js';
+import { CONTEXT_OPTIONS, DEFAULT_CONTEXT, FULL_CONTEXT, MODEL, REASONING_OPTIONS } from '../shared/ollama.js';
 import { api, CopyButton, Dialog, IconButton } from './ui.jsx';
 
 export function SettingsPanel({ value, status, close, onSave, checkConnection }) {
@@ -35,14 +35,18 @@ export function SettingsPanel({ value, status, close, onSave, checkConnection })
         </div>
         {status.error && <p className="help-text">{status.error}</p>}
         <label>Context window
-          <select value={draft.context} onChange={(event) => setDraft({ ...draft, context: event.target.value === 'max' ? 'max' : Number(event.target.value) })}>
-            <option value="max">Model maximum ({status.maximum.toLocaleString()} tokens)</option>
+          <select value={draft.context} onChange={(event) => {
+            const value = event.target.value;
+            setDraft({ ...draft, context: [DEFAULT_CONTEXT, FULL_CONTEXT].includes(value) ? value : Number(value) });
+          }}>
+            <option value={DEFAULT_CONTEXT}>Automatic (up to {status.maximum.toLocaleString()} tokens)</option>
+            <option value={FULL_CONTEXT}>Always allocate model maximum ({status.maximum.toLocaleString()} tokens)</option>
             {CONTEXT_OPTIONS.filter((size) => size < status.maximum || size === draft.context).map((size) => (
               <option key={size} value={size}>{size.toLocaleString()} tokens</option>
             ))}
           </select>
         </label>
-        <p className="help-text">Larger windows let the model use more history and excerpts, and require more memory on the Ollama Mac.</p>
+        <p className="help-text">Automatic reuses the context already loaded in Ollama when it fits the prompt. Otherwise it selects a window based on prompt size.</p>
         <label>Reasoning effort
           <select value={draft.reasoning} onChange={(event) => setDraft({ ...draft, reasoning: event.target.value })}>
             {REASONING_OPTIONS.map((level) => <option key={level} value={level}>{level[0].toUpperCase() + level.slice(1)}</option>)}

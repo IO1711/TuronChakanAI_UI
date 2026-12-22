@@ -3,7 +3,9 @@ import { CopyButton, Dialog } from './ui.jsx';
 
 const detailLabels = {
   model: 'model', document: 'document', documents: 'documents', passages: 'passages', unreadable: 'unreadable files',
-  context: 'context tokens', reasoning: 'reasoning', excerpts: 'excerpts sent',
+  modelState: 'model status', loadedContext: 'context tokens loaded',
+  context: 'context tokens requested', contextLimit: 'context token limit', promptTokens: 'estimated prompt tokens',
+  reasoning: 'reasoning', excerpts: 'excerpts sent',
   historyTurns: 'prior turns', responseBudget: 'token response budget', reason: 'finish reason',
 };
 const metricRows = [
@@ -81,15 +83,15 @@ export function LogsPanel({ trace, close }) {
                 </li>
               ))}
             </ol>
-            <section className="trace-section" aria-label="Model thinking">
-              <div className="trace-heading">
-                <h3>Model thinking</h3>
-                {!!trace.thinking && <CopyButton text={trace.thinking} label="Copy model thinking" />}
-              </div>
-              {trace.thinking
-                ? <pre className="trace-thinking" tabIndex={0}>{trace.thinking}</pre>
-                : <p className="help-text">{trace.endedAt === undefined ? 'Waiting for thinking text from Ollama.' : 'Ollama returned no thinking text this time.'}</p>}
-            </section>
+            {!!trace.thinking && (
+              <section className="trace-section" aria-label="Model thinking">
+                <div className="trace-heading">
+                  <h3>Model thinking</h3>
+                  <CopyButton text={trace.thinking} label="Copy model thinking" />
+                </div>
+                <pre className="trace-thinking" tabIndex={0}>{trace.thinking}</pre>
+              </section>
+            )}
             {!!timingText.length && (
               <section className="trace-section">
                 <h3>Ollama timings</h3>

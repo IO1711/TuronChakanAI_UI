@@ -4,7 +4,16 @@ import { rankPassages, searchTerms, terms } from './library.js';
 const genericWords = new Set('about attached content contents doc docs document documents draft file files final give information main mean one ones overview point points report reports say summarize summarise summary text version'.split(' '));
 const documentReference = /\b(?:this|that|the|attached|above)\s+(?:document|doc|file|text|report)\b/i;
 const libraryWide = /\b(?:compar(?:e|ing|ison)|contrast|across|all (?:the |my )?(?:files|docs|documents)|each (?:file|doc|document))\b/i;
-const overview = /\b(?:summari[sz]\w*|overview|what\b[^?]*\babout)\b/i;
+const overview = /\b(?:summari[sz]\w*|summary|overview|what\b[^?]*\babout\s*[?.!]*$)/i;
+const documentLookup = /\b(?:which|what)\s+(?:of\s+(?:the|my)\s+)?(?:documents?|files?|docs?|reports?)\b/i;
+
+export function isDocumentLookup(question) {
+  return documentLookup.test(question);
+}
+
+export function isOverview(question) {
+  return libraryWide.test(question) || overview.test(question);
+}
 
 const splitName = (text) => text.replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2');
 const phrase = (text) => ' ' + terms(splitName(text)).join(' ') + ' ';
@@ -33,7 +42,7 @@ export function resolveDocuments(documents, question, { documentPath, previousDo
     const selected = readable.find(({ path }) => path === documentPath);
     return selected ? { document: selected } : { choices: readable, unavailable: true };
   }
-  if (!readable.length || libraryWide.test(question)) return {};
+  if (!readable.length || libraryWide.test(question) || isDocumentLookup(question)) return {};
 
   const reference = documentReference.test(question);
   const questionPhrase = phrase(question);
