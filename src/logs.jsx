@@ -1,12 +1,17 @@
 import React, { useEffect, useState } from 'react';
-import { CopyButton, Dialog } from './ui.jsx';
+import { Download } from 'lucide-react';
+import { actions, phases, reasons } from '../shared/activity.js';
+import { api, CopyButton, Dialog } from './ui.jsx';
 
 const detailLabels = {
-  model: 'model', document: 'document', documents: 'documents', passages: 'passages', unreadable: 'unreadable files',
+  indexed: 'files indexed', pending: 'files pending', sections: 'sections', concepts: 'topics',
+  ids: 'section IDs', files: 'files', arithmetic: 'calculation',
+  model: 'model', document: 'document', documents: 'documents', unreadable: 'unreadable files',
   modelState: 'model status', loadedContext: 'context tokens loaded',
   context: 'context tokens requested', contextLimit: 'context token limit', promptTokens: 'estimated prompt tokens',
   reasoning: 'reasoning', excerpts: 'excerpts sent',
   historyTurns: 'prior turns', responseBudget: 'token response budget', reason: 'finish reason',
+  first: 'first source ID', last: 'last source ID', total: 'source spans', reviewed: 'spans reviewed', kept: 'spans kept',
 };
 const metricRows = [
   ['Model load', 'loadMs', true],
@@ -38,7 +43,7 @@ function useElapsed(startedAt, endedAt) {
 function formatDetails(detail) {
   if (!detail) return '';
   return Object.entries(detail).map(([key, value]) => {
-    const label = detailLabels[key];
+    const label = detailLabels[key] ?? key;
     return typeof value === 'number' ? value.toLocaleString() + ' ' + label : label + ' ' + value;
   }).join(' · ');
 }
@@ -54,7 +59,8 @@ export function ReplyProgress({ stage, startedAt }) {
   );
 }
 
-export function LogsPanel({ trace, close }) {
+export function LogsPanel({ trace, close, shared, initialAnalysis }) {
+  const [analysis, setAnalysis] = useState(!shared && initialAnalysis);
   const elapsed = useElapsed(trace?.startedAt, trace?.endedAt);
   const metrics = metricRows.filter(([, key]) => Number.isFinite(trace?.metrics?.[key]));
   const timingText = metrics.map(([label, key, isDuration]) => (
@@ -62,9 +68,13 @@ export function LogsPanel({ trace, close }) {
   ));
 
   return (
-    <Dialog title="Reply logs" close={close} drawer>
+    <Dialog title={shared ? 'Reply logs' : 'Logs'} close={close} drawer>
       <div className="drawer-content">
-        {!trace ? <p className="help-text">Send a message to see its progress, model thinking, and timings here.</p> : (
+        {!shared && <div className="log-tabs" role="group" aria-label="Log type">
+          <button aria-pressed={!analysis} onClick={() => setAnalysis(false)}>Reply</button>
+          <button aria-pressed={analysis} onClick={() => setAnalysis(true)}>Analysis</button>
+        </div>}
+        {analysis && !shared ? <AnalysisLogs /> : !trace ? <p className="help-text">Send a message to see its progress, model thinking, and timings here.</p> : (
           <>
             <div className="trace-summary">
               <strong role="status">{trace.entries.at(-1)?.stage}</strong>
@@ -94,7 +104,7 @@ export function LogsPanel({ trace, close }) {
             )}
             {!!timingText.length && (
               <section className="trace-section">
-                <h3>Ollama timings</h3>
+                <h3>Final answer timings</h3>
                 <dl className="trace-metrics">
                   {timingText.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
                 </dl>
@@ -105,4 +115,78 @@ export function LogsPanel({ trace, close }) {
       </div>
     </Dialog>
   );
+}
+
+const passNames = ['', 'Overview', 'Sections', 'References', 'Verification', 'Practice questions', 'Embeddings'];
+
+function tokenStats(event) {
+  const prefix = event.estimated ? '≈' : '';
+  return [
+    event.reasoning && event.reasoning + ' reasoning',
+    event.promptTokens != null && prefix + event.promptTokens.toLocaleString() + ' input tokens',
+    event.generatedTokens != null && prefix + event.generatedTokens.toLocaleString() + ' generated',
+    event.tokensPerSecond != null && prefix + event.tokensPerSecond + ' tokens/s',
+  ].filter(Boolean).join(' · ');
+}
+
+export function LiveAnalysis({ event }) {
+  return <small className="analysis-live">
+    <span className="thinking-dot" aria-hidden="true" /> {phases[event.phase]} · {duration(event.elapsedMs)}
+    {event.quietMs > 5000 && ' · Last token ' + duration(event.quietMs) + ' ago'}
+    {tokenStats(event) && <><br />{tokenStats(event)}</>}
+  </small>;
+}
+
+function AnalysisLogs() {
+  const [report, setReport] = useState(null);
+  const [offline, setOffline] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer;
+    async function load() {
+      try {
+        const result = await api('/api/analysis', { signal: controller.signal });
+        setReport(result);
+        setOffline(false);
+      } catch {
+        if (!controller.signal.aborted) setOffline(true);
+      }
+      if (!controller.signal.aborted) timer = setTimeout(load, 1000);
+    }
+    load();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, []);
+  const live = report?.active;
+  return <>
+    {offline ? <p className="message-error">Cannot refresh analysis logs. Reconnecting…</p> :
+      <section className="analysis-now">
+        <strong>{!report ? 'Reading logs…' : live ? passNames[live.pass] + ' in progress' : 'No analysis running'}</strong>
+        {live && <LiveAnalysis event={live} />}
+        {live?.context && <small>{live.context.toLocaleString()} context tokens</small>}
+      </section>}
+    <div className="trace-section">
+      <a className="secondary-button export-diagnostics" href="/api/analysis/diagnostics" download="turon-diagnostics.json">
+        <Download size={15} aria-hidden="true" /> Export diagnostics
+      </a>
+      <p className="help-text">Downloads technical statistics and status codes to this Mac. Excludes filenames, documents, chat, model text and raw errors.</p>
+    </div>
+    <section className="trace-section">
+      <h3>Recent activity</h3>
+      <p className="help-text">Last 100 attempts, newest first. ≈ marks estimates until Ollama reports counts.</p>
+      <ol className="trace-timeline analysis-timeline">
+        {report?.events.map((event, i) => <li key={i}>
+          <time>{duration(event.elapsedMs)}</time>
+          <div>
+            <strong>{passNames[event.pass]} · {actions[event.action]}</strong>
+            {event.reason && <small className="failure-cause">{reasons[event.reason]}{event.httpStatus && ' (HTTP ' + event.httpStatus + ')'}</small>}
+            {event.reason && <small>{phases[event.phase]}</small>}
+            {!!event.context && <small>{event.context.toLocaleString()} context tokens</small>}
+            {tokenStats(event) && <small>{tokenStats(event)}</small>}
+            <small>{[['Load', 'loadMs'], ['Prompt', 'promptMs'], ['First token', 'firstTokenMs'], ['Generation', 'generationMs']]
+              .filter(([, key]) => event[key] != null).map(([label, key]) => label + ' ' + duration(event[key])).join(' · ')}</small>
+          </div>
+        </li>)}
+      </ol>
+    </section>
+  </>;
 }

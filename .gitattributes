@@ -1,0 +1,4 @@
+*.command text eol=lf
+*.sh text eol=lf
+portable/** linguist-generated=true -diff
+portable/runtime/*.xz binary

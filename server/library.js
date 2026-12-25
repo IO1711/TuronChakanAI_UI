@@ -1,3 +1,4 @@
+import { fileRevision, prepareCorrection } from './correction.js';
 import { open, readdir, realpath, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { extname, join, relative, resolve } from 'node:path';
@@ -11,47 +12,6 @@ export function terms(text) {
 
 export function searchTerms(text) {
   return terms(text).filter((term) => !stopWords.has(term));
-}
-
-function makePassages(text, path) {
-  const lines = text.split('\n').flatMap((line, index) => (
-    (line.match(/[\s\S]{1,1000}/gu) ?? ['']).map((part) => ({ part, line: index + 1 }))
-  ));
-  const titleTerms = new Set(terms(path));
-  const passages = [];
-
-  for (let start = 0; start < lines.length;) {
-    let end = start;
-    let size = 0;
-    while (end < lines.length && size + lines[end].part.length <= 2400) {
-      size += lines[end++].part.length + 1;
-    }
-
-    const excerpt = lines.slice(start, end);
-    const first = excerpt.findIndex(({ part }) => part.trim());
-    if (first !== -1) {
-      const last = excerpt.findLastIndex(({ part }) => part.trim());
-      const content = excerpt.slice(first, last + 1).map(({ part, line }, index) => (
-        index > 0 && line !== excerpt[first + index - 1].line ? '\n' + part : part
-      )).join('').trim();
-      const frequencies = new Map();
-      let length = 0;
-      for (const term of terms(content)) {
-        frequencies.set(term, (frequencies.get(term) ?? 0) + 1);
-        length += 1;
-      }
-      passages.push({
-        path, text: content, startLine: excerpt[first].line, endLine: excerpt[last].line,
-        frequencies, length, titleTerms,
-      });
-    }
-
-    if (end === lines.length) break;
-    const overlap = end - start > 2 && lines[end - 1].part.length < 450 ? 1 : 0;
-    start = end - overlap;
-  }
-
-  return passages;
 }
 
 async function listFiles(directory, root, files) {
@@ -70,6 +30,12 @@ async function listFiles(directory, root, files) {
       files.push({ fullPath, path: relative(root, fullPath) });
     }
   }
+}
+
+function decode(path, bytes, signature) {
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes).replace(/\r\n?/g, '\n');
+  if (text.includes('\0')) throw new Error('Expected a text file');
+  return { signature, path, text, size: bytes.length, digest: fileRevision(text), revision: fileRevision(bytes) };
 }
 
 export function createLibrary(root) {
@@ -96,9 +62,11 @@ export function createLibrary(root) {
           const handle = await open(fullPath, constants.O_RDONLY | constants.O_NOFOLLOW);
           try {
             const bytes = await handle.readFile();
-            const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes).replace(/\r\n?/g, '\n');
-            if (text.includes('\0')) throw new Error('Expected a text file');
-            cached = { signature, path, text, size: file.size, passages: makePassages(text, path) };
+            const after = await handle.stat();
+            if (signature !== [after.ino, after.size, after.mtimeMs, after.ctimeMs].join(':') || bytes.length !== after.size) {
+              throw new Error('Document changed during the scan.');
+            }
+            cached = decode(path, bytes, signature);
             cache.set(path, cached);
           } finally {
             await handle.close();
@@ -116,42 +84,37 @@ export function createLibrary(root) {
     return { documents, skipped };
   }
 
-  return { root, refresh };
-}
+  // A scan started before a save must never publish an older version after it.
+  let pending = Promise.resolve();
+  function exclusive(task) {
+    const result = pending.then(task);
+    pending = result.catch(() => {});
+    return result;
+  }
 
-const queryWords = new Set('doc docs document documents file files report reports explain explains mention mentions discuss discusses cover covers describe describes'.split(' '));
-
-export function rankPassages(passages, question, earlierQuestions) {
-  const query = new Map();
-  for (const [text, weight] of [...earlierQuestions.map((text) => [text, 0.25]), [question, 1]]) {
-    for (const term of searchTerms(text)) {
-      if (queryWords.has(term)) continue;
-      query.set(term, weight);
-      // Match simple English plurals such as "loans" against "loan" in the text or title.
-      if (/^[a-z]{3,}s$/.test(term) && !term.endsWith('ss')) {
-        const singular = term.slice(0, -1);
-        query.set(singular, Math.max(query.get(singular) ?? 0, weight * 0.8));
+  function correct(path, change, commit) {
+    return exclusive(async () => {
+      const { documents, skipped } = await refresh();
+      const original = documents.find(doc => doc.path === path);
+      if (!original) throw Object.assign(new Error('This file is no longer available in Library.'), { status: 409 });
+      const { bytes, save } = prepareCorrection(join(root, original.path), original, change);
+      const updated = decode(path, bytes);
+      const next = documents.map(doc => doc === original ? updated : doc);
+      let saved = false;
+      try {
+        commit(documents, next, skipped, () => {
+          save();
+          saved = true;
+          cache.delete(path);
+        });
+      } catch (error) {
+        if (!saved) throw error;
+        return { ...updated, warning: 'File saved. Refresh Library to retry updating the index.' };
       }
-    }
-  }
-  const frequency = new Map();
-  for (const passage of passages) {
-    for (const term of query.keys()) {
-      if (passage.frequencies.has(term)) frequency.set(term, (frequency.get(term) ?? 0) + 1);
-    }
+      if (!saved) throw new Error('Could not verify the document backup. Refresh Library and try again.');
+      return updated;
+    });
   }
 
-  const average = passages.reduce((sum, passage) => sum + passage.length, 0) / passages.length || 1;
-  return passages.map((passage) => {
-    let score = 0;
-    for (const [term, weight] of query) {
-      const count = passage.frequencies.get(term) ?? 0;
-      const inverseFrequency = Math.log(1 + (passages.length - (frequency.get(term) ?? 0) + 0.5) / ((frequency.get(term) ?? 0) + 0.5));
-      score += weight * inverseFrequency * (
-        (count * 2.2) / (count + 1.2 * (0.25 + 0.75 * passage.length / average))
-        + (passage.titleTerms.has(term) ? 0.7 : 0)
-      );
-    }
-    return { passage, score };
-  }).sort((a, b) => b.score - a.score);
+  return { root, refresh: () => exclusive(refresh), correct };
 }

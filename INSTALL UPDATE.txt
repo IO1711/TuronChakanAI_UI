@@ -1,0 +1,80 @@
+Turon Library for Mac | Update an existing installation
+=======================================================
+
+You can update while the library is only partially analyzed. You need
+enough free disk space for another copy of .turon/knowledge.sqlite.
+Keep this folder and its database backups private.
+
+1. In the current app, open Library and note the folder path and saved
+   progress. The folder containing library is your existing Turon folder.
+   Keep the same Ollama model selected. Leave every document unchanged.
+
+2. Close the Turon browser tabs. In the Terminal window running Turon,
+   press Control+C. Stop any other Turon or sharing servers using this
+   folder. You can leave Ollama running.
+
+3. In Finder, open your EXISTING Turon folder. Press Command+Shift+.
+   (period) to show hidden items. Check that .turon/knowledge.sqlite
+   and your library folder are there. If missing, find the original
+   installation before continuing. Leave both folders in place.
+
+4. Rename the old portable folder to portable-old. If this name already
+   exists, use a different unused name. Copy only the new portable folder
+   from Turon Update into the existing Turon folder. It must be beside
+   the original Start Turon.command. Do not merge the two portable folders.
+
+5. Double-click the existing Start Turon.command. Open Library in the
+   browser and check your saved progress. If you already have the
+   incremental update, no new database migration is needed. Older versions
+   show "Upgrade backup verified" after backing up the existing index.
+   Nothing is uploaded.
+
+6. Wait until Library lists the original documents and saved progress.
+   This first scan records the starting version for future edits. You
+   do not have to wait for all five model passes. Completed sections
+   resume automatically. Only unfinished generation may repeat.
+
+7. Select a document in Library. In Quality scan, click a finding to
+   highlight it, or choose Correct beside it to see the surrounding text.
+   Type your own correction and click Save correction. Cancel discards
+   your draft. Only that occurrence changes in the original file. Public
+   visitors cannot edit files. The AI never makes changes to your files.
+
+8. For a split word, enter the complete word on one line. To delete a
+   hidden character, clear the field and click Remove character. If the
+   file changed elsewhere, reload the document and check the finding again.
+
+9. Return to All documents to see Last replacement backup verified and
+   retained and affected section counts. No restart or Repair knowledge
+   is needed. If a backup fails, check free space and permissions before
+   trying again. The manual correction is not written if backup fails.
+
+For bulk edits you can still prepare copies outside library. Keep your
+own private copies of originals. Stop Turon, use Finder Replace to save
+corrected UTF-8 files under the same names and paths, then restart Turon.
+
+A verified before-replacement snapshot is created in .turon/backups for
+each manual save or batch of external changes. These backups include private source text
+and accumulate over time. Keep adequate free space. A change to even one
+word can affect the entire section containing it. Changes to headings,
+table headers, equations or linked rules can affect other sections.
+The app also updates the overview and finishes previously pending passes.
+
+If the library unexpectedly appears empty, stop Turon and verify the
+folder you launched. Do not move or edit the originals to fix this.
+
+Rollback for this update, only if necessary
+------------------------------------------
+Stop Turon and all other servers as above. Keep a separate local copy
+of the current .turon directory first. Rename the new portable folder
+and put the previous one back under the name portable. If updating from
+the incremental edition, restart now with the existing database.
+
+Only for an older version that needed a migration, move the current
+knowledge.sqlite and any matching -wal, -shm or -journal files together
+to a separate private folder. Copy the verified before-incremental-*.sqlite
+snapshot shown in Library from .turon/backups/ into .turon/ and name the
+copy knowledge.sqlite. Keep the snapshot itself. Restore matching original
+documents from your private copies before restarting the old launcher.
+This returns the index to the moment before the upgrade. Later analysis
+will be absent from the restored index. Chats are separate.

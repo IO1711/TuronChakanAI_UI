@@ -5,10 +5,12 @@ import { BookOpen, FileText, PencilLine, RotateCcw } from 'lucide-react';
 import { CopyButton, IconButton } from './ui.jsx';
 import { ReplyProgress } from './logs.jsx';
 
-const marker = /\[(\d+)\]/g;
+const marker = /\[(\d+(?:\s*,\s*\d+)*)\]/g;
+const sourceIds = match => match[1].split(',').map(Number);
+const sourceTitle = source => source.path + ' · ' + source.startLine + '\n' + source.text;
 
 export function citedSources(text, sources = []) {
-  const ids = new Set(Array.from(text.matchAll(marker), (match) => Number(match[1])));
+  const ids = new Set(Array.from(text.matchAll(marker)).flatMap(sourceIds));
   return sources.filter(({ id }) => ids.has(id));
 }
 
@@ -24,10 +26,12 @@ function remarkCitations(sources) {
         const nodes = [];
         let offset = 0;
         for (const match of child.value.matchAll(marker)) {
-          const id = Number(match[1]);
-          if (!sources.has(id)) continue;
+          const ids = sourceIds(match);
+          if (!ids.every(id => sources.has(id))) continue;
           if (match.index > offset) nodes.push({ type: 'text', value: child.value.slice(offset, match.index) });
-          nodes.push({ type: 'link', url: '#source-' + id, children: [{ type: 'text', value: String(id) }] });
+          for (const id of ids) {
+            nodes.push({ type: 'link', url: '#source-' + id, children: [{ type: 'text', value: String(id) }] });
+          }
           offset = match.index + match[0].length;
         }
         if (!nodes.length) return [child];
@@ -51,7 +55,7 @@ const Markdown = memo(function Markdown({ content, sources, onSource }) {
           a({ href, children }) {
             const source = sourceMap.get(Number(/^#source-(\d+)$/.exec(href ?? '')?.[1]));
             if (source) {
-              return <button className="citation" title={source.path} type="button" aria-label={'Source ' + source.id + ', ' + source.path} onClick={() => onSource(source)}>{source.id}</button>;
+              return <button className="citation" title={sourceTitle(source)} type="button" aria-label={'Source ' + source.id + ', ' + source.path} onClick={() => onSource(source)}>{source.id}</button>;
             }
             return <a href={href} target="_blank" rel="noreferrer noopener">{children}</a>;
           },
@@ -118,7 +122,7 @@ export const Message = memo(function Message({ message, live, progress, editable
           <div className="references">
             <span>Sources</span>
             {references.map((source) => (
-              <button type="button" key={source.id} className="source-chip" title={source.path} onClick={() => onSource(source)}>
+              <button type="button" key={source.id} className="source-chip" title={sourceTitle(source)} onClick={() => onSource(source)}>
                 <FileText size={14} aria-hidden="true" /><b>{source.id}</b><span>{source.path}</span>
               </button>
             ))}

@@ -1,0 +1,70 @@
+Turon Library for Mac
+=====================
+
+You need an Apple silicon Mac with Ollama and a local chat model installed.
+
+1. Unzip the download. Keep the entire folder together.
+2. Put your text documents inside the library folder.
+3. Double-click Start Turon.command. Turon opens in your browser.
+4. To switch models, choose an installed model in Settings > Ollama model.
+
+For local search by meaning, run this once in Terminal on this Mac.
+
+    ollama pull qwen3-embedding:0.6b
+
+The command downloads model weights. Your documents stay on this Mac.
+Keep gpt-oss:20b selected for chat. Without the embedding model, the chat
+model can still browse the section directory and read original files.
+
+Open Library to follow analysis. Select Retry analysis after installing the
+embedding model. First-time analysis can take a while. It resumes after chat.
+Analysis reads each document, extracts sections, checks relationships,
+verifies the rules and prepares practical Uzbek questions. Library shows
+the current pass. Chat settings do not limit background analysis.
+Turon starts at the model's maximum context and steps down if Ollama reports
+a memory error. The app does not cap analysis output length.
+
+A stalled step can retry with simpler output, lower reasoning or less input.
+New work starts again at the highest available reasoning level.
+
+Open Library > Analysis logs to see the live stage, token counts, speed,
+timings and retry reasons. Live token counts and rates are estimates.
+Export diagnostics downloads turon-diagnostics.json on this Mac. It includes
+only technical measurements and status codes for the active step and the last
+100 attempts. It omits filenames, paths, document text, prompts, replies,
+model thinking and raw errors. Nothing is uploaded. Never send the database,
+chat logs or screenshots when troubleshooting confidential material.
+
+Unchanged sections and vectors are preserved with the same model.
+New passes run once on previously indexed files. Turon resumes automatically
+at the last complete checkpoint. An interrupted partial result may repeat.
+Use Library > Retry analysis if a step needs another attempt.
+
+Fast lets the model choose sections. Deep review reads the originals in full.
+Use Logs to see which sources and calculations were checked.
+
+The hidden .turon folder holds local, unencrypted chats and the knowledge
+database. Protect it like your original files. Ollama must run on this Mac.
+
+To test with fictional Uzbek documents after the first launch, open Terminal
+in this folder and run the following command.
+
+    .turon/runtime/node portable/server/evaluate.mjs
+
+Keep the Terminal window open while you chat. You can minimize it.
+To stop Turon, click that window and press Control+C.
+
+If the browser does not open, visit http://127.0.0.1:5173 while Turon is running.
+If Ollama is offline, open Ollama and click Check connection in Turon settings.
+
+The launcher is not notarized. If macOS blocks it, check that you downloaded
+a trusted copy. See Apple's guidance at https://support.apple.com/en-us/102445
+for the Open Anyway option in System Settings > Privacy & Security.
+
+Open a document in Library and choose Correct next to a Quality scan
+finding. Enter your own correction, then click Save correction to change
+only that occurrence in the original file. The AI never edits your file.
+Each save creates a private knowledge backup under .turon/backups.
+For updates follow INSTALL UPDATE.txt. Keep library and
+.turon in the original location. The update checks a private database backup
+before migrating and schedules targeted repairs automatically.

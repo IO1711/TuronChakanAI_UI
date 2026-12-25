@@ -1,19 +1,11 @@
 import { basename, extname } from 'node:path';
-import { rankPassages, searchTerms, terms } from './library.js';
+import { searchTerms, terms } from './library.js';
 
 const genericWords = new Set('about attached content contents doc docs document documents draft file files final give information main mean one ones overview point points report reports say summarize summarise summary text version'.split(' '));
 const documentReference = /\b(?:this|that|the|attached|above)\s+(?:document|doc|file|text|report)\b/i;
 const libraryWide = /\b(?:compar(?:e|ing|ison)|contrast|across|all (?:the |my )?(?:files|docs|documents)|each (?:file|doc|document))\b/i;
 const overview = /\b(?:summari[sz]\w*|summary|overview|what\b[^?]*\babout\s*[?.!]*$)/i;
 const documentLookup = /\b(?:which|what)\s+(?:of\s+(?:the|my)\s+)?(?:documents?|files?|docs?|reports?)\b/i;
-
-export function isDocumentLookup(question) {
-  return documentLookup.test(question);
-}
-
-export function isOverview(question) {
-  return libraryWide.test(question) || overview.test(question);
-}
 
 const splitName = (text) => text.replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2');
 const phrase = (text) => ' ' + terms(splitName(text)).join(' ') + ' ';
@@ -37,12 +29,12 @@ function nameScore(path, questionPhrase, keywords, allowPartial) {
 }
 
 export function resolveDocuments(documents, question, { documentPath, previousDocuments } = {}) {
-  const readable = documents.filter(({ passages }) => passages.length);
+  const readable = documents.filter(({ text }) => text.trim());
   if (documentPath) {
     const selected = readable.find(({ path }) => path === documentPath);
     return selected ? { document: selected } : { choices: readable, unavailable: true };
   }
-  if (!readable.length || libraryWide.test(question) || isDocumentLookup(question)) return {};
+  if (!readable.length || libraryWide.test(question) || documentLookup.test(question)) return {};
 
   const reference = documentReference.test(question);
   const questionPhrase = phrase(question);
@@ -52,6 +44,11 @@ export function resolveDocuments(documents, question, { documentPath, previousDo
     .map((document) => ({ document, score: nameScore(document.path, questionPhrase, keywords, allowPartial) }))
     .filter(({ score }) => score > 0)
     .sort((a, b) => b.score - a.score);
+
+  // A topic like "loans?" can match a filename and still have evidence in other files.
+  // Keep explicit paths, filenames, attachments and references to a specific document.
+  if (!reference && !overview.test(question) && !/\b(?:document|file|doc|report)\b/i.test(question)
+    && !ranked.some(({ score }) => score >= 100)) return {};
 
   // Keep multiple explicitly named files available for questions involving more than one source.
   if (/\b(?:both|and|versus|vs)\b/i.test(question) && ranked.filter(({ score }) => score >= 50).length > 1) return {};
@@ -67,11 +64,5 @@ export function resolveDocuments(documents, question, { documentPath, previousDo
   const priorMatches = choices.filter(({ path }) => previous.has(path));
   if (priorMatches.length === 1) return { document: priorMatches[0] };
 
-  if (keywords.length) {
-    const topicMatches = new Set(rankPassages(choices.flatMap(({ passages }) => passages), keywords.join(' '), [])
-      .filter(({ score }) => score > 0)
-      .map(({ passage }) => passage.path));
-    if (topicMatches.size === 1) return { document: choices.find(({ path }) => topicMatches.has(path)) };
-  }
   return { choices: priorMatches.length ? priorMatches : choices };
 }

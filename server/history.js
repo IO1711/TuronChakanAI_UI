@@ -7,6 +7,8 @@ const isText = (value) => typeof value === 'string' && value.trim().length > 0;
 function validSource(source) {
   return Number.isSafeInteger(source?.id) && source.id > 0
     && isText(source.path) && typeof source.text === 'string'
+    && (source.before === undefined || typeof source.before === 'string')
+    && (source.after === undefined || typeof source.after === 'string')
     && Number.isSafeInteger(source.startLine) && source.startLine > 0
     && Number.isSafeInteger(source.endLine) && source.endLine >= source.startLine;
 }

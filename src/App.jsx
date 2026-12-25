@@ -4,7 +4,7 @@ import {
   Download, FileSearch, Files, Layers3, LibraryBig, ListChecks, Menu, MessageSquare,
   MoreHorizontal, PencilLine, Plus, Search, Settings2, Square, Terminal, Trash2, X,
 } from 'lucide-react';
-import { DEFAULT_CONTEXT, DEFAULT_ENDPOINT, MAX_CONTEXT, MODEL } from '../shared/ollama.js';
+import { DEFAULT_CONTEXT, DEFAULT_ENDPOINT, FALLBACK_CONTEXT, MAX_CONTEXT, MODEL } from '../shared/ollama.js';
 import { readNdjson } from '../shared/ndjson.js';
 import { citedSources, Message } from './messages.jsx';
 import { browserHistory, loadHistory, saveHistory } from './history.js';
@@ -13,7 +13,7 @@ import { LibraryPanel, SettingsPanel, SourcePanel } from './panels.jsx';
 import { api, Dialog, IconButton } from './ui.jsx';
 import deskImage from './library-desk.jpg';
 
-const defaults = { endpoint: DEFAULT_ENDPOINT, context: DEFAULT_CONTEXT, reasoning: 'low' };
+const defaults = { endpoint: DEFAULT_ENDPOINT, context: DEFAULT_CONTEXT, reasoning: 'medium', model: MODEL };
 const starters = [
   { title: 'Summarize', prompt: 'Summarize the main points in my library.', icon: ListChecks },
   { title: 'Find a detail', prompt: 'Which document explains ', icon: FileSearch },
@@ -88,10 +88,11 @@ export default function App() {
   const [savingDialog, setSavingDialog] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [below, setBelow] = useState(false);
+  const [mode, setMode] = useState('fast');
   const [live, setLive] = useState(null);
   const [traces, setTraces] = useState(() => new Map());
   const [settings, setSettings] = useState(defaults);
-  const [status, setStatus] = useState({ checking: true, connected: false, maximum: MAX_CONTEXT });
+  const [status, setStatus] = useState({ checking: true, connected: false });
   const [library, setLibrary] = useState({ documents: [], loading: true });
   const request = useRef(null);
   const scrollPositions = useRef(new Map());
@@ -106,7 +107,9 @@ export default function App() {
   const trace = traces.get(selectedId);
   const messages = selected?.messages ?? [];
   const hasConversation = !!messages.length || !!streaming;
-  const context = typeof settings.context === 'number' ? Math.min(status.maximum, settings.context) : status.maximum;
+  const reported = status.model === settings.model ? status.maximum : undefined;
+  const maximum = reported ?? (settings.model === MODEL ? MAX_CONTEXT : FALLBACK_CONTEXT);
+  const context = typeof settings.context === 'number' ? Math.min(maximum, settings.context) : maximum;
   const automaticContext = settings.context === DEFAULT_CONTEXT;
   const shared = settings.shared;
   const SettingsControl = shared ? 'span' : 'button';
@@ -121,18 +124,25 @@ export default function App() {
     try {
       setStatus({ ...await api('/api/status'), checking: false });
     } catch (error) {
-      setStatus({ connected: false, checking: false, maximum: MAX_CONTEXT, error: error.message });
+      setStatus({ connected: false, checking: false, error: error.message });
     }
   }, []);
 
-  const refreshLibrary = useCallback(async () => {
-    setLibrary((state) => ({ ...state, loading: true }));
+  const refreshLibrary = useCallback(async (action) => {
+    if (action !== 'poll') setLibrary((state) => ({ ...state, loading: true }));
     try {
-      setLibrary({ ...await api('/api/library'), loading: false });
+      const result = ['retry', 'repair'].includes(action) ? await api('/api/library/' + action, { method: 'POST' }) : await api('/api/library');
+      setLibrary({ ...result, loading: false });
+      return result;
     } catch (error) {
       setLibrary((state) => ({ ...state, loading: false, error: error.message }));
     }
   }, []);
+
+  useEffect(() => {
+    const timer = setInterval(() => refreshLibrary('poll'), panel?.type === 'library' ? 2500 : 20000);
+    return () => clearInterval(timer);
+  }, [panel?.type, refreshLibrary]);
 
   useEffect(() => {
     loadHistory().catch(async (error) => {
@@ -298,7 +308,7 @@ export default function App() {
       const response = await fetch('/api/chat', {
         method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          messages: modelMessages(nextMessages),
+          messages: modelMessages(nextMessages), mode,
           documentPath: nextMessages.at(-1).document,
           previousDocuments: viewedDocument ? [viewedDocument] : previousDocuments,
         }),
@@ -483,7 +493,7 @@ export default function App() {
           {selected && <IconButton icon={MoreHorizontal} label="Conversation options" onClick={() => setPanel({ type: 'options' })} />}
           <div className="top-actions">
             <button type="button" className="top-library" onClick={showLibrary}><Files size={16} aria-hidden="true" /><span>Library</span></button>
-            <button type="button" className="top-logs" aria-label="Logs" title="Reply logs" onClick={() => setPanel({ type: 'logs' })}><Terminal size={16} aria-hidden="true" /><span>Logs</span></button>
+            <button type="button" className="top-logs" aria-label="Logs" title="Logs" onClick={() => setPanel({ type: 'logs' })}><Terminal size={16} aria-hidden="true" /><span>Logs</span></button>
             <SettingsControl type={shared ? undefined : 'button'} className="connection-badge" title={status.error ?? (shared ? undefined : 'Ollama connection settings')} onClick={openSettings}>
               <i className={'status-dot ' + (status.connected ? 'online' : '')} />
               <span>{status.checking ? 'Connecting…' : status.connected ? 'Ollama connected' : 'Ollama offline'}</span>
@@ -535,21 +545,28 @@ export default function App() {
               />
               <div className="composer-toolbar">
                 <SettingsControl type={shared ? undefined : 'button'} className="model-chip" onClick={openSettings} title={context.toLocaleString() + (automaticContext ? ' token context limit' : ' token context window')}>
-                  <Cpu size={15} aria-hidden="true" /> {MODEL}<span>{automaticContext ? 'Auto context' : Math.round(context / 1024) + 'K context'}</span>
+                  <Cpu size={15} aria-hidden="true" />
+                  <span className="model-chip-name">{settings.model}</span>
+                  <span className="model-chip-context">{automaticContext ? 'Auto context' : Math.round(context / 1024) + 'K context'}</span>
                 </SettingsControl>
+                <select className="review-mode" aria-label="Review mode" title={mode === 'deep' ? 'Review all original text before answering' : 'Let the model investigate the local index and open original text'}
+                  value={mode} disabled={!!live} onChange={event => setMode(event.target.value)}>
+                  <option value="fast">Fast</option>
+                  <option value="deep">Deep review</option>
+                </select>
                 {streaming && !pendingReply && !streaming.finishing
                   ? <IconButton icon={Square} label="Stop generation" className="send-button stop-button" onClick={() => request.current?.abort()} />
                   : <button type="submit" className="send-button" aria-label="Send message" title={live?.pendingChange ? 'Save or discard the unsaved reply first' : live ? 'Another chat is generating' : 'Send message'} disabled={!draft.trim() || !!live || !ready}><ArrowUp size={19} aria-hidden="true" /></button>}
               </div>
             </form>
-            <div className="composer-caption"><span>Library answers include citations.</span><span><kbd>Shift</kbd> + <kbd>Enter</kbd> for a new line</span></div>
+            <div className="composer-caption"><span>{mode === 'deep' ? 'Reviews all text in scope.' : 'Checks answers against original text.'}</span><span><kbd>Shift</kbd> + <kbd>Enter</kbd> for a new line</span></div>
           </div>
         </div>
       </main>
 
-      {!shared && panel?.type === 'settings' && <SettingsPanel value={settings} status={status} close={closePanel} checkConnection={checkConnection} onSave={(saved) => { setSettings(saved); checkConnection(); }} />}
-      {panel?.type === 'logs' && <LogsPanel trace={trace} close={closePanel} />}
-      {panel?.type === 'library' && <LibraryPanel library={library} shared={shared} close={closePanel} refresh={refreshLibrary} onPreview={setViewedDocument} onAsk={askAboutDocument} />}
+      {!shared && panel?.type === 'settings' && <SettingsPanel value={settings} status={status} close={closePanel} checkConnection={checkConnection} onSave={(saved) => { setSettings(saved); checkConnection(); refreshLibrary('retry'); }} />}
+      {panel?.type === 'logs' && <LogsPanel shared={shared} initialAnalysis={panel.analysis ?? !trace} trace={trace} close={closePanel} />}
+      {panel?.type === 'library' && <LibraryPanel showLogs={() => setPanel({ type: 'logs', analysis: true })} library={library} shared={shared} close={closePanel} refresh={refreshLibrary} onPreview={setViewedDocument} onAsk={askAboutDocument} />}
       {panel?.type === 'source' && <SourcePanel source={panel.source} close={closePanel} />}
       {panel?.type === 'options' && selected && (
         <Dialog title="Conversation options" close={closePanel}>
